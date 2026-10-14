@@ -122,6 +122,7 @@ class OvpnDcoClient : public Client,
             udpconf->frame = config->transport.frame;
             udpconf->stats = config->transport.stats;
             udpconf->socket_protect = config->transport.socket_protect;
+            udpconf->local_bind = config->transport.local_bind;
             udpconf->server_addr_float = config->transport.server_addr_float;
             transport_factory = udpconf;
         }
@@ -132,6 +133,7 @@ class OvpnDcoClient : public Client,
             tcpconf->frame = config->transport.frame;
             tcpconf->stats = config->transport.stats;
             tcpconf->socket_protect = config->transport.socket_protect;
+            tcpconf->local_bind = config->transport.local_bind;
             transport_factory = tcpconf;
         }
 

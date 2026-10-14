@@ -32,6 +32,7 @@
 #include <openvpn/common/userpass.hpp>
 #include <openvpn/buffer/bufstr.hpp>
 #include <openvpn/buffer/buflimit.hpp>
+#include <openvpn/transport/bindlocal.hpp>
 #include <openvpn/transport/tcplink.hpp>
 #include <openvpn/transport/client/transbase.hpp>
 #include <openvpn/transport/socket_protect.hpp>
@@ -212,6 +213,7 @@ class ClientConfig : public TransportClientFactory
     DigestFactory::Ptr digest_factory; // needed by proxy auth methods
 
     SocketProtect *socket_protect;
+    BindLocal::Config local_bind;
 
     bool skip_html;
 
@@ -960,6 +962,16 @@ class Client : public TransportClient, AsyncResolvableTCP
         OPENVPN_LOG("Contacting " << server_endpoint << " via HTTP Proxy");
         parent->transport_wait_proxy();
         socket.open(server_endpoint.protocol());
+
+        const std::string err = BindLocal::bind(socket, config->local_bind, server_endpoint, true);
+        if (!err.empty())
+        {
+            OPENVPN_LOG("Skipping " << server_endpoint << ": " << err);
+            config->stats->error(Error::TRANSPORT_ERROR);
+            stop();
+            parent->transport_error(Error::UNDEF, err + " (HTTP Proxy)");
+            return;
+        }
 
         if (config->socket_protect)
         {

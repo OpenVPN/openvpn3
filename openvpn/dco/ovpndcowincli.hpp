@@ -387,26 +387,13 @@ class OvpnDcoWinClient : public Client,
 
         peer.Proto = proto_.is_tcp() ? OVPN_PROTO_TCP : OVPN_PROTO_UDP;
 
-        openvpn_io::ip::address addr = endpoint_.address();
-        if (addr.is_v4())
+        const std::string err = OvpnDcoWin::set_peer_endpoints(peer, endpoint_, config->transport.local_bind);
+        if (!err.empty())
         {
-            peer.Remote.Addr4.sin_family = AF_INET;
-            peer.Remote.Addr4.sin_port = ::htons(endpoint_.port());
-            std::memcpy(&peer.Remote.Addr4.sin_addr,
-                        addr.to_v4().to_bytes().data(),
-                        sizeof(peer.Remote.Addr4.sin_addr));
-            peer.Local.Addr4.sin_family = peer.Remote.Addr4.sin_family;
-            peer.Local.Addr4.sin_port = 0;
-        }
-        else
-        {
-            peer.Remote.Addr6.sin6_family = AF_INET6;
-            peer.Remote.Addr6.sin6_port = ::htons(endpoint_.port());
-            std::memcpy(&peer.Remote.Addr6.sin6_addr,
-                        addr.to_v6().to_bytes().data(),
-                        sizeof(peer.Remote.Addr6.sin6_addr));
-            peer.Local.Addr6.sin6_family = peer.Remote.Addr6.sin6_family;
-            peer.Local.Addr6.sin6_port = 0;
+            config->transport.stats->error(Error::TRANSPORT_ERROR);
+            transport_parent->transport_error(Error::UNDEF, err + " (dco-win)");
+            stop_();
+            return;
         }
 
         openvpn_io::windows::overlapped_ptr ov{io_context,

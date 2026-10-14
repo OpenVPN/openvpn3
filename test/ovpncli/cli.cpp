@@ -1020,6 +1020,10 @@ static void start_thread(Client &client)
 
 int openvpn_client(int argc, char *argv[], const std::string *profile_content)
 {
+    constexpr int opt_bind_local_addr = 7;
+    constexpr int opt_bind_local_port = 8;
+    constexpr int opt_force_nobind = 9;
+
     // clang-format off
     static const struct option longopts[] = {
         {.name = "username",                  .has_arg = required_argument, .flag = nullptr, .val = 'u'},
@@ -1074,6 +1078,9 @@ int openvpn_client(int argc, char *argv[], const std::string *profile_content)
         {.name = "remote-override",             .has_arg = required_argument, .flag = nullptr, .val = 5  },
 #endif
         {.name = "tbc",                       .has_arg = no_argument,       .flag = nullptr, .val = 6  },
+        {.name = "bind-local-addr",           .has_arg = required_argument, .flag = nullptr, .val = opt_bind_local_addr},
+        {.name = "bind-local-port",           .has_arg = required_argument, .flag = nullptr, .val = opt_bind_local_port},
+        {.name = "force-nobind",              .has_arg = no_argument,       .flag = nullptr, .val = opt_force_nobind},
         {.name = "app-custom-protocols",      .has_arg = required_argument, .flag = nullptr, .val = 'K'},
         {.name = "certcheck-cert",            .has_arg = required_argument, .flag = nullptr, .val = 'o'},
         {.name = "certcheck-pkey",            .has_arg = required_argument, .flag = nullptr, .val = 'O'},
@@ -1098,6 +1105,9 @@ int openvpn_client(int argc, char *argv[], const std::string *profile_content)
             std::string allowUnusedAddrFamilies;
             std::string server;
             std::string port;
+            std::string bind_local_address;
+            std::string bind_local_port;
+            bool force_nobind = false;
             int timeout = 0;
             std::string compress;
             std::string privateKeyPassword;
@@ -1173,6 +1183,15 @@ int openvpn_client(int argc, char *argv[], const std::string *profile_content)
 #endif
                 case 6: // --tbc
                     generateTunBuilderCaptureEvent = true;
+                    break;
+                case opt_bind_local_addr:
+                    bind_local_address = optarg;
+                    break;
+                case opt_bind_local_port:
+                    bind_local_port = optarg;
+                    break;
+                case opt_force_nobind:
+                    force_nobind = true;
                     break;
                 case 'e':
                     eval = true;
@@ -1364,6 +1383,9 @@ int openvpn_client(int argc, char *argv[], const std::string *profile_content)
                     }
                     config.serverOverride = server;
                     config.portOverride = port;
+                    config.bindLocalAddress = bind_local_address;
+                    config.bindLocalPort = bind_local_port;
+                    config.forceNobind = force_nobind;
                     config.protoOverride = proto;
                     config.connTimeout = timeout;
                     config.compressionMode = compress;
@@ -1596,6 +1618,9 @@ int openvpn_client(int argc, char *argv[], const std::string *profile_content)
         std::cout << "--proto, -P           : protocol override (udp|tcp)\n";
         std::cout << "--server, -s          : server override\n";
         std::cout << "--port, -R            : port override\n";
+        std::cout << "--bind-local-addr     : bind the transport socket to this source IP address\n";
+        std::cout << "--bind-local-port     : bind the transport socket to this source port\n";
+        std::cout << "--force-nobind        : never bind the transport socket, ignoring lport/local/bind\n";
 #ifdef OPENVPN_REMOTE_OVERRIDE
         std::cout << "--remote-override     : command to run to generate next remote (returning host,ip,port,proto)\n";
 #endif

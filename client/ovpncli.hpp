@@ -198,6 +198,18 @@ struct ConfigCommon
     // option of profile
     std::string portOverride;
 
+    // Bind the transport socket to this source IP address, overriding the
+    // profile's "local" and "nobind" directives. Empty leaves the profile in charge.
+    std::string bindLocalAddress;
+
+    // Bind the transport socket to this source port, overriding the profile's
+    // "lport" and "nobind" directives. Empty leaves the profile in charge.
+    std::string bindLocalPort;
+
+    // Never bind the transport socket, ignoring the profile's "lport", "local"
+    // and "bind". Cannot be combined with bindLocalAddress or bindLocalPort.
+    bool forceNobind = false;
+
     // Connection timeout in seconds, or 0 to retry indefinitely
     int connTimeout = 0;
 

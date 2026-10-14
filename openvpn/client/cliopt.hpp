@@ -18,6 +18,8 @@
 #ifndef OPENVPN_CLIENT_CLIOPT_H
 #define OPENVPN_CLIENT_CLIOPT_H
 
+#include <cstddef>
+#include <cstdint>
 #include <string>
 #include <tuple>
 #include <unordered_set>
@@ -39,6 +41,7 @@
 #include <openvpn/tun/tristate_setting.hpp>
 #include <openvpn/netconf/hwaddr.hpp>
 
+#include <openvpn/transport/bindlocal.hpp>
 #include <openvpn/transport/socket_protect.hpp>
 #include <openvpn/transport/reconnect_notify.hpp>
 #include <openvpn/transport/client/udpcli.hpp>
@@ -308,6 +311,9 @@ class ClientOptions : public RC<thread_unsafe_refcount>
 
         // get "float" option
         server_addr_float = opt.exists("float");
+
+        // get local bind options: lport, local, bind/nobind, and the API's
+        local_bind = parse_local_bind(opt, config.clientconf);
 
         // special remote cache handling for proxies
         if (alt_proxy)
@@ -801,9 +807,6 @@ class ClientOptions : public RC<thread_unsafe_refcount>
     /* Features not implemented but safe enough to ignore */
     std::unordered_set<std::string> settings_feature_not_implemented_warn = {
         "allow-pull-fqdn",
-        "bind",
-        "local",
-        "lport",
         "mlock",
         "mtu-disc",
         "mtu-test",
@@ -871,7 +874,6 @@ class ClientOptions : public RC<thread_unsafe_refcount>
         "fast-io",
         "max-routes",
         "mute-replay-warnings",
-        "nobind", /* only behaviour in v3 client anyway */
         "prng",
         "rcvbuf",         /* present in many configs */
         "replay-persist", /* Makes little sense in TLS mode */
@@ -929,6 +931,190 @@ class ClientOptions : public RC<thread_unsafe_refcount>
         std::map<std::string, std::vector<Option>> options_per_category;
         bool fatal = false;
     };
+
+    /**
+     * @brief Work out the transport socket's source bind from the profile and the API.
+     *
+     * @details
+     * Precedence, highest first:
+     *
+     * - `forceNobind`: never bind. Combining it with `bindLocalAddress` or
+     *   `bindLocalPort` is an error. The profile's directives are ignored, and so
+     *   are their conflicts with `nobind`.
+     * - `bindLocalAddress` / `bindLocalPort`: replace the profile's `local` and
+     *   `lport`, and override a profile `nobind`, which profiles written for
+     *   OpenVPN 2 nearly always carry. The profile's conflicts with `nobind` are
+     *   then not checked, and a profile directive the app did not replace still
+     *   applies.
+     * - The profile's `local`, `lport` and `bind`. OpenVPN 2 rejects each of these
+     *   combined with `nobind` (`options.c`, `--bind and --nobind can't be used
+     *   together` and its two siblings), so they are rejected here too.
+     * - None of these: no bind, v3's long-standing behaviour.
+     *
+     * The address must be an IP literal. Unlike OpenVPN 2, a hostname in `local`
+     * is not resolved.
+     *
+     * @param opt The parsed profile.
+     * @param api The settings the app passed in through ClientAPI::Config.
+     * @return What to bind, or a disabled config when nothing asks for a bind.
+     * @throws option_error on a conflict listed above, or if the address is not
+     *  an IP literal or the port is not a valid port number.
+     */
+    static BindLocal::Config parse_local_bind(const OptionList &opt, const ClientAPI::ConfigCommon &api)
+    {
+        // Look all four up first: get_ptr() marks an option used, so the
+        // directives ignored below are not reported as unknown.
+        const bool nobind = opt.exists("nobind");
+        const bool bind = opt.exists("bind");
+        const Option *lport = opt.get_ptr("lport");
+        const Option *local = opt.get_ptr("local");
+
+        const bool profile_bind = bind || lport != nullptr || local != nullptr;
+        const bool api_bind = !api.bindLocalAddress.empty() || !api.bindLocalPort.empty();
+
+        if (api.forceNobind)
+        {
+            check_force_nobind(profile_bind, api_bind);
+            return {};
+        }
+
+        if (nobind && api_bind)
+        {
+            OPENVPN_LOG("NOTE: bindLocalAddress/bindLocalPort override the profile's nobind");
+        }
+        else if (nobind)
+        {
+            check_nobind(bind, lport != nullptr, local != nullptr);
+        }
+
+        BindLocal::Config config{.enabled = profile_bind || api_bind};
+        if (!config.enabled)
+        {
+            return config;
+        }
+
+        config.addr = parse_local_bind_addr(local, api);
+        config.port = parse_local_bind_port(lport, api);
+        if (bind && config.port == 0)
+        {
+            OPENVPN_LOG("NOTE: bind without lport uses an ephemeral source port; unlike OpenVPN 2 it does not inherit port");
+        }
+
+        return config;
+    }
+
+    /**
+     * @brief Apply the app's `forceNobind`.
+     *
+     * @param profile_bind Whether the profile carries `lport`, `local` or `bind`.
+     * @param api_bind Whether the app also set `bindLocalAddress` or `bindLocalPort`.
+     * @throws option_error if @p api_bind is set.
+     */
+    static void check_force_nobind(const bool profile_bind, const bool api_bind)
+    {
+        if (api_bind)
+        {
+            throw option_error(ERR_INVALID_CONFIG, "forceNobind can't be used with bindLocalAddress or bindLocalPort");
+        }
+        if (profile_bind)
+        {
+            OPENVPN_LOG("NOTE: lport/local/bind ignored, the app forces nobind");
+        }
+    }
+
+    /**
+     * @brief Apply the profile's `nobind`.
+     *
+     * @param bind Whether the profile carries `bind`.
+     * @param lport Whether the profile carries `lport`.
+     * @param local Whether the profile carries `local`.
+     * @throws option_error naming the first profile directive that contradicts
+     *  `nobind`, in OpenVPN 2's wording.
+     */
+    static void check_nobind(const bool bind, const bool lport, const bool local)
+    {
+        if (bind)
+        {
+            throw option_error(ERR_INVALID_CONFIG, "bind and nobind can't be used together");
+        }
+        if (lport)
+        {
+            throw option_error(ERR_INVALID_CONFIG, "lport and nobind don't make sense when used together");
+        }
+        if (local)
+        {
+            throw option_error(ERR_INVALID_CONFIG, "local and nobind don't make sense when used together");
+        }
+    }
+
+    /**
+     * @brief Pick the source address, `bindLocalAddress` winning over `local`.
+     *
+     * @param local The profile's `local`, or null.
+     * @param api The settings the app passed in through ClientAPI::Config.
+     * @return The address, or empty for the wildcard.
+     * @throws option_error if the address is not an IP literal.
+     */
+    static std::string parse_local_bind_addr(const Option *local, const ClientAPI::ConfigCommon &api)
+    {
+        constexpr std::size_t max_addr_len = 128;
+
+        std::string title = "local";
+        std::string addr;
+        if (!api.bindLocalAddress.empty())
+        {
+            title = "bindLocalAddress";
+            addr = api.bindLocalAddress;
+        }
+        else if (local != nullptr)
+        {
+            addr = local->get(1, max_addr_len);
+        }
+
+        if (!addr.empty() && !IP::Addr::is_valid(addr))
+        {
+            throw option_error(ERR_INVALID_CONFIG,
+                               title + " " + addr + " is not an IP address; unlike OpenVPN 2, a hostname is not resolved");
+        }
+        return addr;
+    }
+
+    /**
+     * @brief Pick the source port, `bindLocalPort` winning over `lport`.
+     *
+     * @param lport The profile's `lport`, or null.
+     * @param api The settings the app passed in through ClientAPI::Config.
+     * @return The port, or zero to let the kernel pick one.
+     * @throws option_error if the port is not a valid port number.
+     */
+    static std::uint16_t parse_local_bind_port(const Option *lport, const ClientAPI::ConfigCommon &api)
+    {
+        constexpr std::size_t max_port_len = 16;
+
+        std::string title = "lport";
+        std::string port;
+        if (!api.bindLocalPort.empty())
+        {
+            title = "bindLocalPort";
+            port = api.bindLocalPort;
+        }
+        else if (lport != nullptr)
+        {
+            port = lport->get(1, max_port_len);
+        }
+
+        if (port.empty())
+        {
+            return 0;
+        }
+
+        unsigned int value = 0;
+        if (!HostPort::is_valid_port(port, &value))
+        {
+            throw option_error(ERR_INVALID_CONFIG, "bad " + title + " port number: " + port);
+        }
+        return static_cast<std::uint16_t>(value);
+    }
 
     /**
      * This groups all the options that OpenVPN 2.x supports that the
@@ -1227,6 +1413,14 @@ class ClientOptions : public RC<thread_unsafe_refcount>
     {
         return cli_stats;
     }
+    /**
+     * @brief The source bind the socket transports will apply.
+     * @return The profile's directives with the API settings applied.
+     */
+    const BindLocal::Config &local_bind_config() const
+    {
+        return local_bind;
+    }
     ClientEvent::Queue &events()
     {
         return *cli_events;
@@ -1355,6 +1549,10 @@ class ClientOptions : public RC<thread_unsafe_refcount>
         transconf.server_addr_float = server_addr_float;
         transconf.synchronous_dns_lookup = synchronous_dns_lookup;
         transconf.protocol = transport_protocol;
+        if (local_bind.enabled)
+        {
+            OPENVPN_LOG("NOTE: lport/local/bind ignored, the external transport owns its socket");
+        }
         transport_factory = extern_transport_factory->new_transport_factory(transconf);
 #ifdef OPENVPN_GREMLIN
         udpconf->gremlin_config = gremlin_config;
@@ -1370,6 +1568,7 @@ class ClientOptions : public RC<thread_unsafe_refcount>
             transconf.stats = cli_stats;
             transconf.server_addr_float = server_addr_float;
             transconf.socket_protect = socket_protect;
+            transconf.local_bind = local_bind;
             transport_factory = dco->new_transport_factory(transconf);
         }
         else if (alt_proxy)
@@ -1383,6 +1582,10 @@ class ClientOptions : public RC<thread_unsafe_refcount>
             conf.digest_factory.reset(new CryptoDigestFactory<SSLLib::CryptoAPI>());
             conf.socket_protect = socket_protect;
             conf.rng = rng;
+            if (local_bind.enabled)
+            {
+                OPENVPN_LOG("NOTE: lport/local/bind ignored, " << alt_proxy->name() << " owns its socket");
+            }
             transport_factory = alt_proxy->new_transport_client_factory(conf);
         }
         else if (http_proxy_options)
@@ -1397,6 +1600,7 @@ class ClientOptions : public RC<thread_unsafe_refcount>
             httpconf->stats = cli_stats;
             httpconf->digest_factory.reset(new CryptoDigestFactory<SSLLib::CryptoAPI>(cp_main->ssl_factory->libctx()));
             httpconf->socket_protect = socket_protect;
+            httpconf->local_bind = local_bind;
             httpconf->http_proxy_options = http_proxy_options;
             httpconf->rng = rng;
 #ifdef PRIVATE_TUNNEL_PROXY
@@ -1414,6 +1618,7 @@ class ClientOptions : public RC<thread_unsafe_refcount>
                 udpconf->frame = frame;
                 udpconf->stats = cli_stats;
                 udpconf->socket_protect = socket_protect;
+                udpconf->local_bind = local_bind;
                 udpconf->server_addr_float = server_addr_float;
 #ifdef OPENVPN_GREMLIN
                 udpconf->gremlin_config = gremlin_config;
@@ -1432,6 +1637,7 @@ class ClientOptions : public RC<thread_unsafe_refcount>
                 tcpconf->frame = frame;
                 tcpconf->stats = cli_stats;
                 tcpconf->socket_protect = socket_protect;
+                tcpconf->local_bind = local_bind;
 #ifdef OPENVPN_TLS_LINK
                 if (transport_protocol.is_tls())
                     tcpconf->use_tls = true;
@@ -1460,6 +1666,7 @@ class ClientOptions : public RC<thread_unsafe_refcount>
     ProtoContext::ProtoConfig::Ptr cp_relay;
     RemoteList::Ptr remote_list;
     bool server_addr_float;
+    BindLocal::Config local_bind;
     TransportClientFactory::Ptr transport_factory;
     TunClientFactory::Ptr tun_factory;
     SocketProtect *socket_protect;

@@ -20,6 +20,7 @@
 #include <openvpn/client/remotelist.hpp>
 #include <openvpn/frame/frame.hpp>
 #include <openvpn/log/sessionstats.hpp>
+#include <openvpn/transport/bindlocal.hpp>
 #include <openvpn/transport/protocol.hpp>
 #include <openvpn/transport/client/transbase.hpp>
 #include <openvpn/tun/layer.hpp>
@@ -49,6 +50,7 @@ struct DCO : public virtual RC<thread_unsafe_refcount>
         Frame::Ptr frame;
         SessionStats::Ptr stats;
         SocketProtect *socket_protect = nullptr;
+        BindLocal::Config local_bind;
     };
 
     struct TunConfig

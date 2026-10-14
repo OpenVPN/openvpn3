@@ -51,6 +51,9 @@
 #include <openvpn/dco/key.hpp>
 #include <openvpn/dco/ovpn-dco.h>
 #include <openvpn/win/modname.hpp>
+// Pre-include for the same reason as the kovpn block above: this one opens
+// namespace openvpn::OvpnDcoWin, which must not nest inside DCOTransport.
+#include <openvpn/dco/ovpndcowinpeer.hpp>
 #else
 #error either ENABLE_KOVPN, ENABLE_OVPNDCO or ENABLE_OVPNDCOWIN must be defined
 #endif

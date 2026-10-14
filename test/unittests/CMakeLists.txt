@@ -97,6 +97,7 @@ add_executable(coreUnitTests
         test_string.cpp
         test_buffer.cpp
         test_bufstream.cpp
+        test_bindlocal.cpp
         test_proto.cpp
         test_peerid.cpp
 )

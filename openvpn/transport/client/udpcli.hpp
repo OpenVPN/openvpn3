@@ -23,6 +23,7 @@
 #include <openvpn/common/platform.hpp>
 #include <openvpn/transport/udplink.hpp>
 #include <openvpn/transport/client/transbase.hpp>
+#include <openvpn/transport/bindlocal.hpp>
 #include <openvpn/transport/socket_protect.hpp>
 #include <openvpn/client/remotelist.hpp>
 
@@ -41,6 +42,7 @@ class ClientConfig : public TransportClientFactory
     SessionStats::Ptr stats;
 
     SocketProtect *socket_protect;
+    BindLocal::Config local_bind;
 
 #ifdef OPENVPN_GREMLIN
     Gremlin::Config::Ptr gremlin_config;
@@ -281,6 +283,16 @@ class Client : public TransportClient, AsyncResolvableUDP
         OPENVPN_LOG("Contacting " << server_endpoint << " via UDP");
         parent->transport_wait();
         socket.open(server_endpoint.protocol());
+
+        const std::string err = BindLocal::bind(socket, config->local_bind, server_endpoint, false);
+        if (!err.empty())
+        {
+            OPENVPN_LOG("Skipping " << server_endpoint << ": " << err);
+            config->stats->error(Error::TRANSPORT_ERROR);
+            stop();
+            parent->transport_error(Error::UNDEF, err + " (UDP)");
+            return;
+        }
 
         if (config->socket_protect)
         {

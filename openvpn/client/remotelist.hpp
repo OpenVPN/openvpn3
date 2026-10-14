@@ -507,6 +507,10 @@ class RemoteList : public RC<thread_unsafe_refcount>
                             unsupported_in_connection_block(*conn_block, "http-proxy");
                             unsupported_in_connection_block(*conn_block, "http-proxy-option");
                             unsupported_in_connection_block(*conn_block, "http-proxy-user-pass");
+                            unsupported_in_connection_block(*conn_block, "lport");
+                            unsupported_in_connection_block(*conn_block, "local");
+                            unsupported_in_connection_block(*conn_block, "bind");
+                            unsupported_in_connection_block(*conn_block, "nobind");
                         }
 
                         // connection block options encapsulation via user-defined factory

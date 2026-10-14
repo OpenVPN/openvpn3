@@ -23,6 +23,7 @@
 #include <openvpn/transport/tlslink.hpp>
 #endif
 #include <openvpn/transport/client/transbase.hpp>
+#include <openvpn/transport/bindlocal.hpp>
 #include <openvpn/transport/socket_protect.hpp>
 #include <openvpn/client/remotelist.hpp>
 
@@ -39,6 +40,7 @@ class ClientConfig : public TransportClientFactory
     SessionStats::Ptr stats;
 
     SocketProtect *socket_protect;
+    BindLocal::Config local_bind;
 
 #ifdef OPENVPN_TLS_LINK
     bool use_tls = false;
@@ -289,6 +291,16 @@ class Client : public TransportClient, AsyncResolvableTCP
                                   << server_protocol.str());
         parent->transport_wait();
         socket.open(server_endpoint.protocol());
+
+        const std::string err = BindLocal::bind(socket, config->local_bind, server_endpoint, true);
+        if (!err.empty())
+        {
+            OPENVPN_LOG("Skipping " << server_endpoint << ": " << err);
+            config->stats->error(Error::TRANSPORT_ERROR);
+            stop();
+            parent->transport_error(Error::UNDEF, err + " (TCP)");
+            return;
+        }
 
         if (config->socket_protect)
         {

@@ -650,6 +650,11 @@ OPENVPN_CLIENT_EXPORT void OpenVPNClientHelper::parse_config(const Config &confi
             se.friendlyName = i->friendlyName;
             eval.serverList.push_back(std::move(se));
         }
+
+        if (!eval.error)
+        {
+            ClientOptions::parse_local_bind(options, config);
+        }
     }
     catch (const std::exception &e)
     {
