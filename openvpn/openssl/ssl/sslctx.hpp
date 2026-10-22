@@ -898,9 +898,9 @@ class OpenSSLContext : public SSLFactoryAPI
         /**
          * @brief Stores @p hint for client_hello_callback(); see SSLAPI::set_sni_hint()
          */
-        void set_sni_hint(std::string hint) override
+        void set_sni_hint(const SNI::Hint &hint) override
         {
-            sni_hint = std::move(hint);
+            sni_hint = hint;
         }
 
         void mark_no_cache() override
@@ -1253,7 +1253,7 @@ class OpenSSLContext : public SSLFactoryAPI
         AuthCert::Ptr authcert;
         OpenSSLSessionCache::Key::UPtr sess_cache_key; // client-side only
         OpenSSLContext::Ptr sni_ctx;
-        std::string sni_hint; // server-side only
+        SNI::Hint sni_hint; // server-side only
         bool ssl_bio_linkage;
         bool overflow;
         bool called_did_full_handshake;
@@ -2410,10 +2410,13 @@ class OpenSSLContext : public SSLFactoryAPI
 
             // A hint is final: letting the SNI decide when the hint is unrecognized would
             // let the client pick a context the hint's source never authorized.
-            if (!self_ssl->sni_hint.empty() && self->config->sni_handler)
+            const std::string &hint = self_ssl->sni_hint.name;
+            if (!hint.empty() && self->config->sni_handler != nullptr)
             {
-                if (!sni_name.empty() && sni_name != self_ssl->sni_hint)
-                    OPENVPN_LOG("SNI " << sni_name << " ignored in favor of hint " << self_ssl->sni_hint);
+                if (!sni_name.empty() && sni_name != hint)
+                {
+                    OPENVPN_LOG("SNI " << sni_name << " ignored in favor of hint " << hint);
+                }
 
                 SSLFactoryAPI::Ptr fapi;
                 SNI::Metadata::UPtr sm;
@@ -2423,14 +2426,14 @@ class OpenSSLContext : public SSLFactoryAPI
                 }
                 catch (const std::exception &e)
                 {
-                    OPENVPN_LOG("SNI HANDLER ERROR (hint " << self_ssl->sni_hint << "): " << e.what());
+                    OPENVPN_LOG("SNI HANDLER ERROR (hint " << hint << "): " << e.what());
                     return sni_error(e.what(), SSL_AD_INTERNAL_ERROR, self, self_ssl, al);
                 }
                 if (fapi)
                 {
                     if (self_ssl->authcert)
                     {
-                        self_ssl->authcert->sni = self_ssl->sni_hint;
+                        self_ssl->authcert->sni = hint;
                         self_ssl->authcert->sni_metadata = std::move(sm);
                     }
                     adopt_sni_factory(s, self, self_ssl, fapi);
@@ -2461,7 +2464,9 @@ class OpenSSLContext : public SSLFactoryAPI
                     try
                     {
                         SNI::Metadata::UPtr sm;
-                        fapi = self->config->sni_handler->sni_hello(sni_name, sm, self->config);
+                        // Not moved: the outer catch logs sni_name if adopt_sni_factory() throws.
+                        // coverity[COPY_INSTEAD_OF_MOVE]
+                        fapi = self->config->sni_handler->sni_hello({.name = sni_name, .vars = {}}, sm, self->config);
                         if (self_ssl->authcert)
                             self_ssl->authcert->sni_metadata = std::move(sm);
                     }

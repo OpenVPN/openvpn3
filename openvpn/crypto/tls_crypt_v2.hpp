@@ -24,6 +24,7 @@
 #include <openvpn/crypto/static_key.hpp>
 #include <openvpn/crypto/tls_crypt.hpp>
 #include <openvpn/random/randapi.hpp>
+#include <openvpn/ssl/sni_metadata.hpp>
 #include <openvpn/ssl/sslchoose.hpp>
 
 namespace openvpn {
@@ -344,9 +345,10 @@ class TLSCryptMetadata : public RC<thread_unsafe_refcount>
      * authenticated. An override should derive the name from that metadata, which the
      * client, unlike the SNI, cannot choose. See SSLAPI::set_sni_hint().
      *
-     * @return the name, or empty for none (the default)
+     * @return the name, empty for none (the default), and any values from the
+     *         metadata the handler may name the client by
      */
-    virtual std::string sni_hint() const
+    virtual SNI::Hint sni_hint() const
     {
         return {};
     }

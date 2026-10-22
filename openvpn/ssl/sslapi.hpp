@@ -26,6 +26,7 @@
 #include <openvpn/buffer/buffer.hpp>
 #include <openvpn/frame/frame.hpp>
 #include <openvpn/auth/authcert.hpp>
+#include <openvpn/ssl/sni_metadata.hpp>
 #include <openvpn/crypto/definitions.hpp>
 #include <openvpn/pki/epkibase.hpp>
 #include <openvpn/pki/pktype.hpp>
@@ -78,9 +79,9 @@ class SSLAPI : public RC<thread_unsafe_refcount>
      * ignored either way, so the client cannot pick a context the hint rules out.
      * A no-op without SNI handler support.
      *
-     * @param hint  the name, or empty for none
+     * @param hint  the name, empty for none, and the values the handler may use
      */
-    virtual void set_sni_hint(std::string hint)
+    virtual void set_sni_hint(const SNI::Hint &hint)
     {
     }
 

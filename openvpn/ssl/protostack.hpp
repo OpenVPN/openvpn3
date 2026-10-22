@@ -264,9 +264,9 @@ class ProtoStackBase
     /**
      * @brief See SSLAPI::set_sni_hint()
      */
-    void set_sni_hint(std::string hint)
+    void set_sni_hint(const SNI::Hint &hint)
     {
-        ssl_->set_sni_hint(std::move(hint));
+        ssl_->set_sni_hint(hint);
     }
 
   private:

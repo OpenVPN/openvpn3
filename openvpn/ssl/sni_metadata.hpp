@@ -11,8 +11,9 @@
 
 #pragma once
 
-#include <string>
+#include <map>
 #include <memory>
+#include <string>
 
 namespace openvpn {
 
@@ -28,6 +29,17 @@ class Metadata
     virtual std::string sni_client_name(const AuthCert &ac) const = 0;
 
     virtual ~Metadata() = default;
+};
+
+/**
+ * @brief What a server's SNI handler selects by in place of the ClientHello SNI
+ *
+ * See SSLAPI::set_sni_hint().
+ */
+struct Hint
+{
+    std::string name;                        ///< the context to select; empty for none
+    std::map<std::string, std::string> vars; ///< values the handler may name the client by
 };
 
 } // namespace SNI

@@ -25,14 +25,15 @@ class HandlerBase
   public:
     using UPtr = std::unique_ptr<HandlerBase>;
 
-    // Return a new SSLFactoryAPI for this SNI name.
+    // Return a new SSLFactoryAPI for the SNI name hint.name.
     // Implementation may also set sni_metadata.
-    // Return SSLFactoryAPI::Ptr() if sni_name is not recognized.
-    // The caller guarantees that sni_name is valid UTF-8 and
+    // Return SSLFactoryAPI::Ptr() if hint.name is not recognized.
+    // hint.vars is empty unless the name came from SSLAPI::set_sni_hint().
+    // The caller guarantees that a ClientHello SNI name is valid UTF-8 and
     // doesn't contain any control characters.
 
     // clang-format off
-    virtual SSLFactoryAPI::Ptr sni_hello(const std::string &sni_name,
+    virtual SSLFactoryAPI::Ptr sni_hello(const Hint &hint,
                                          SNI::Metadata::UPtr &sni_metadata,
                                          SSLConfigAPI::Ptr default_factory) const = 0;
     // clang-format on

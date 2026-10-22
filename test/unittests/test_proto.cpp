@@ -24,12 +24,14 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <thread>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <openvpn/common/platform.hpp>
 #include <openvpn/ssl/sslchoose.hpp>
+#include <openvpn/ssl/sni_metadata.hpp>
 #include <openvpn/client/cliproto.hpp>
 
 
@@ -1009,24 +1011,26 @@ static auto create_client_proto_context(ClientSSLAPI::Config::Ptr cc,
 }
 
 /**
- * @brief Server SNI handler that records every name it is asked about
+ * @brief Server SNI handler that records every hint it is asked about
  *
  * Answers with a fresh factory, as PG's does, so that the SSL_CTX swap runs.
  */
 struct SniProbe : public SNI::HandlerBase
 {
     /**
-     * @brief Records @p sni_name and answers it if it is in @c known
+     * @brief Records @p hint and answers its name if it is in @c known
      *
      * @return a new factory from @p default_config, or null for an unknown name
      */
-    SSLFactoryAPI::Ptr sni_hello(const std::string &sni_name,
+    SSLFactoryAPI::Ptr sni_hello(const SNI::Hint &hint,
                                  SNI::Metadata::UPtr &sni_metadata,
                                  SSLConfigAPI::Ptr default_config) const override
     {
-        asked.push_back(sni_name);
-        if (known.count(sni_name) == 0)
+        asked.push_back(hint);
+        if (!known.contains(hint.name))
+        {
             return {};
+        }
         return default_config->new_factory();
     }
 
@@ -1038,9 +1042,9 @@ struct SniProbe : public SNI::HandlerBase
         return by_sni;
     }
 
-    std::set<std::string> known;            ///< names it recognizes
-    mutable std::vector<std::string> asked; ///< in order
-    bool by_sni = true;                     ///< whether the ClientHello SNI may select
+    std::set<std::string> known;          ///< names it recognizes
+    mutable std::vector<SNI::Hint> asked; ///< in order
+    bool by_sni = true;                   ///< whether the ClientHello SNI may select
 };
 
 /**
@@ -1051,7 +1055,7 @@ struct HintingMetadata : public TLSCryptMetadata
     /**
      * @brief Offers @p hint for every session
      */
-    explicit HintingMetadata(std::string hint)
+    explicit HintingMetadata(SNI::Hint hint)
         : hint_(std::move(hint))
     {
     }
@@ -1059,13 +1063,13 @@ struct HintingMetadata : public TLSCryptMetadata
     /**
      * @brief The fixed hint
      */
-    std::string sni_hint() const override
+    SNI::Hint sni_hint() const override
     {
         return hint_;
     }
 
   private:
-    std::string hint_;
+    SNI::Hint hint_;
 };
 
 /**
@@ -1076,7 +1080,7 @@ struct HintingMetadataFactory : public TLSCryptMetadataFactory
     /**
      * @brief Makes hooks that offer @p hint
      */
-    explicit HintingMetadataFactory(std::string hint)
+    explicit HintingMetadataFactory(SNI::Hint hint)
         : hint_(std::move(hint))
     {
     }
@@ -1090,7 +1094,7 @@ struct HintingMetadataFactory : public TLSCryptMetadataFactory
     }
 
   private:
-    std::string hint_;
+    SNI::Hint hint_;
 };
 
 // Configures one specific test run */
@@ -1113,6 +1117,8 @@ struct proto_test
     SniProbe *sni_probe = nullptr;
     //! What the server's tls-crypt-v2 metadata hook offers as SNI hint.
     std::string sni_hint;
+    //! The values offered with sni_hint.
+    std::map<std::string, std::string> sni_vars;
     //! SNI the client puts in its ClientHello.
     std::string client_sni;
     //! Message loop length; one renegotiation takes about RENEG * 10 iterations.
@@ -1231,7 +1237,7 @@ int test(const struct proto_test &t)
         if (t.sni_hint.empty())
             sp->tls_crypt_metadata_factory.reset(new CryptoTLSCryptMetadataFactory());
         else
-            sp->tls_crypt_metadata_factory.reset(new HintingMetadataFactory(t.sni_hint));
+            sp->tls_crypt_metadata_factory.reset(new HintingMetadataFactory({.name = t.sni_hint, .vars = t.sni_vars}));
         sp->tls_crypt_ = ProtoContext::ProtoConfig::TLSCrypt::V2;
         sp->tls_crypt_v2_serverkey_id = !t.tls_crypt_v2_key_fn.empty();
         sp->tls_crypt_v2_serverkey_dir = t.tls_crypt_v2_dir;
@@ -1708,7 +1714,19 @@ TEST_F(ProtoUnitTest, TlsCryptV2SniHintSelectsContextOnEveryKey)
     int ret = test_retry(N_RETRIES, {.tls_crypt_v2_key_fn = "tls-crypt-v2-client-with-serverkey.key", .sni_probe = &probe, .sni_hint = "acme", .iterations = SNI_HINT_ITER});
     EXPECT_EQ(ret, 0);
     EXPECT_GE(probe.asked.size(), 2u);
-    EXPECT_THAT(probe.asked, testing::Each(testing::Eq("acme")));
+    EXPECT_THAT(probe.asked, testing::Each(testing::Field(&SNI::Hint::name, testing::Eq("acme"))));
+}
+
+// The hint's values reach the SNI handler with its name, on every key.
+TEST_F(ProtoUnitTest, TlsCryptV2SniHintVarsReachHandler)
+{
+    SniProbe probe;
+    probe.known = {"acme"};
+    const std::map<std::string, std::string> vars = {{"uid", "u1"}, {"did", "d1"}};
+    const int ret = test_retry(N_RETRIES, {.tls_crypt_v2_key_fn = "tls-crypt-v2-client-with-serverkey.key", .sni_probe = &probe, .sni_hint = "acme", .sni_vars = vars, .iterations = SNI_HINT_ITER});
+    EXPECT_EQ(ret, 0);
+    EXPECT_GE(probe.asked.size(), 2u);
+    EXPECT_THAT(probe.asked, testing::Each(testing::Field(&SNI::Hint::vars, testing::Eq(vars))));
 }
 
 // A recognized hint wins over a ClientHello SNI the handler would also recognize.
@@ -1719,7 +1737,7 @@ TEST_F(ProtoUnitTest, TlsCryptV2SniHintOutranksClientSni)
     int ret = test_retry(N_RETRIES, {.tls_crypt_v2_key_fn = "tls-crypt-v2-client-with-serverkey.key", .sni_probe = &probe, .sni_hint = "acme", .client_sni = "other", .iterations = SNI_HINT_ITER});
     EXPECT_EQ(ret, 0);
     EXPECT_GE(probe.asked.size(), 2u);
-    EXPECT_THAT(probe.asked, testing::Each(testing::Eq("acme")));
+    EXPECT_THAT(probe.asked, testing::Each(testing::Field(&SNI::Hint::name, testing::Eq("acme"))));
 }
 
 // An unrecognized hint keeps the default context, even when the handler would
@@ -1731,10 +1749,10 @@ TEST_F(ProtoUnitTest, TlsCryptV2UnknownSniHintIgnoresClientSni)
     int ret = test_retry(N_RETRIES, {.tls_crypt_v2_key_fn = "tls-crypt-v2-client-with-serverkey.key", .sni_probe = &probe, .sni_hint = "nope", .client_sni = "acme", .iterations = SNI_HINT_ITER});
     EXPECT_EQ(ret, 0);
     EXPECT_GE(probe.asked.size(), 2u);
-    EXPECT_THAT(probe.asked, testing::Each(testing::Eq("nope")));
+    EXPECT_THAT(probe.asked, testing::Each(testing::Field(&SNI::Hint::name, testing::Eq("nope"))));
 }
 
-// Without a hint, the ClientHello SNI still selects.
+// Without a hint, the ClientHello SNI still selects, and comes with no values.
 TEST_F(ProtoUnitTest, TlsCryptV2WithoutSniHintUsesClientSni)
 {
     SniProbe probe;
@@ -1742,7 +1760,8 @@ TEST_F(ProtoUnitTest, TlsCryptV2WithoutSniHintUsesClientSni)
     int ret = test_retry(N_RETRIES, {.tls_crypt_v2_key_fn = "tls-crypt-v2-client-with-serverkey.key", .sni_probe = &probe, .client_sni = "acme", .iterations = SNI_HINT_ITER});
     EXPECT_EQ(ret, 0);
     EXPECT_GE(probe.asked.size(), 2u);
-    EXPECT_THAT(probe.asked, testing::Each(testing::Eq("acme")));
+    EXPECT_THAT(probe.asked, testing::Each(testing::Field(&SNI::Hint::name, testing::Eq("acme"))));
+    EXPECT_THAT(probe.asked, testing::Each(testing::Field(&SNI::Hint::vars, testing::IsEmpty())));
 }
 
 // A tls-auth client has no WKc to hint from, so its SNI selects.
@@ -1753,7 +1772,7 @@ TEST_F(ProtoUnitTest, TlsAuthClientSniSelectsContext)
     int ret = test_retry(N_RETRIES, {.tls_crypt_v2_key_fn = "tls-crypt-v2-client-with-serverkey.key", .use_tls_auth_with_tls_crypt_v2 = true, .client_tls_auth_only = true, .sni_probe = &probe, .client_sni = "acme", .iterations = SNI_HINT_ITER});
     EXPECT_EQ(ret, 0);
     EXPECT_GE(probe.asked.size(), 2u);
-    EXPECT_THAT(probe.asked, testing::Each(testing::Eq("acme")));
+    EXPECT_THAT(probe.asked, testing::Each(testing::Field(&SNI::Hint::name, testing::Eq("acme"))));
 }
 
 // Unless the handler refuses the SNI: the client cannot name its way into a context.
@@ -1787,7 +1806,7 @@ TEST_F(ProtoUnitTest, TlsCryptV2SniHintSelectsWithoutSelectBySni)
     int ret = test_retry(N_RETRIES, {.tls_crypt_v2_key_fn = "tls-crypt-v2-client-with-serverkey.key", .sni_probe = &probe, .sni_hint = "acme", .client_sni = "other", .iterations = SNI_HINT_ITER});
     EXPECT_EQ(ret, 0);
     EXPECT_GE(probe.asked.size(), 2u);
-    EXPECT_THAT(probe.asked, testing::Each(testing::Eq("acme")));
+    EXPECT_THAT(probe.asked, testing::Each(testing::Field(&SNI::Hint::name, testing::Eq("acme"))));
 }
 #endif
 
