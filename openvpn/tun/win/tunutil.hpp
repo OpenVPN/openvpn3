@@ -948,6 +948,68 @@ class ActionSetAdapterDomainSuffix : public Action
     const std::string tap_guid;
 };
 
+// An action to set the adapter MTU, for both IPv4 and IPv6
+class ActionSetAdapterMTU : public Action
+{
+  public:
+    ActionSetAdapterMTU(const DWORD iface_index_arg, const ULONG mtu_arg)
+        : iface_index(iface_index_arg),
+          mtu(mtu_arg)
+    {
+    }
+
+    void execute(std::ostream &os) override
+    {
+        os << to_string() << "\n";
+        set_mtu(AF_INET, os);
+        set_mtu(AF_INET6, os);
+    }
+
+    std::string to_string() const override
+    {
+        return "ActionSetAdapterMTU iface_index=" + std::to_string(iface_index) + " mtu=" + std::to_string(mtu);
+    }
+
+  private:
+    // A failure here is not fatal to the connection -- the address family
+    // might simply be disabled on the adapter -- so we only warn.
+    void set_mtu(const ADDRESS_FAMILY family, std::ostream &os) const
+    {
+        const char *family_name = family == AF_INET6 ? "IPv6" : "IPv4";
+
+        if (family == AF_INET6 && mtu < 1280)
+            os << "NOTE: IPv6 MTU " << mtu << " < 1280 conflicts with IETF standards and might not work\n";
+
+        MIB_IPINTERFACE_ROW ir;
+        ::InitializeIpInterfaceEntry(&ir);
+        ir.Family = family;
+        ir.InterfaceIndex = iface_index;
+
+        DWORD status = ::GetIpInterfaceEntry(&ir);
+        if (status == NO_ERROR)
+        {
+            // must be cleared for IPv4, otherwise SetIpInterfaceEntry()
+            // fails with ERROR_INVALID_PARAMETER
+            if (family == AF_INET)
+                ir.SitePrefixLength = 0;
+            ir.NlMtu = mtu;
+            status = ::SetIpInterfaceEntry(&ir);
+        }
+
+        if (status != NO_ERROR)
+        {
+            const Win::Error err(status);
+            os << "WARNING: setting " << family_name << " MTU to " << mtu << " on interface " << iface_index << " failed: " << err.message() << '\n';
+            return;
+        }
+
+        os << family_name << " MTU set to " << mtu << " on interface " << iface_index << '\n';
+    }
+
+    const DWORD iface_index;
+    const ULONG mtu;
+};
+
 // get the Windows IPv4 routing table
 inline const MIB_IPFORWARDTABLE *windows_routing_table()
 {

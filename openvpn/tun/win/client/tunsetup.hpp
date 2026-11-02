@@ -31,6 +31,7 @@
 #include <openvpn/error/excode.hpp>
 #include <openvpn/time/time.hpp>
 #include <openvpn/tun/proxy.hpp>
+#include <openvpn/tun/tunmtu.hpp>
 #include <openvpn/tun/win/tunutil.hpp>
 #include <openvpn/tun/win/winproxy.hpp>
 #include <openvpn/tun/win/tunutil.hpp>
@@ -455,6 +456,13 @@ class Setup : public SetupBase
 
             // try to delete any stale routes on interface left over from previous session
             create.add(new Util::ActionDeleteAllRoutesOnInterface(tap.index));
+
+            // Set the adapter MTU. Windows derives the TCP MSS it advertises from it,
+            // so without this a pushed tun-mtu leaves the OS believing the tunnel is
+            // 1500 bytes wide. The adapter keeps its MTU across sessions, so set it on
+            // every connect: otherwise a session that pulls no tun-mtu inherits whatever
+            // MTU the previous one left behind.
+            create.add(new Util::ActionSetAdapterMTU(tap.index, static_cast<ULONG>(pull.mtu ? pull.mtu : TUN_MTU_DEFAULT)));
         }
 
         // Set IPv4 Interface
