@@ -2159,7 +2159,10 @@ class ProtoContext : public logging::LoggingMixin<OPENVPN_DEBUG_PROTO,
                 do_encrypt(*pkt.buf, false); // set compress hint to "no"
 
                 // send it
-                proto.net_send(key_id_, pkt);
+                if (!pkt.buf->empty())
+                {
+                    proto.net_send(key_id_, pkt);
+                }
             }
         }
 
@@ -2526,10 +2529,21 @@ class ProtoContext : public logging::LoggingMixin<OPENVPN_DEBUG_PROTO,
             return true;
         }
 
+        /**
+         * @brief Compress and encrypt a data channel packet and prepend its op header
+         * @details If the packet cannot be encrypted, @p buf is emptied so that the
+         *          payload cannot reach the transport.
+         * @param buf Payload in, wire packet out
+         * @param compress_hint Whether the payload is worth trying to compress
+         * @return true if the packet ID is close to wrapping and a renegotiation is due
+         */
         bool do_encrypt(BufferAllocated &buf, const bool compress_hint)
         {
             if (!is_safe_conversion<uint16_t>(proto.config->mss_fix))
+            {
+                buf.reset_size();
                 return false;
+            }
 
             // set MSS for segments client can receive
             if (proto.config->mss_fix > 0)
@@ -2540,9 +2554,11 @@ class ProtoContext : public logging::LoggingMixin<OPENVPN_DEBUG_PROTO,
                 compress->compress(buf, compress_hint);
 
             // trigger renegotiation if we hit encrypt data limit
-            if (data_limit)
-                if (!data_limit_add(DataLimit::Encrypt, buf.size()))
-                    return false;
+            if (data_limit && !data_limit_add(DataLimit::Encrypt, buf.size()))
+            {
+                buf.reset_size();
+                return false;
+            }
 
             bool pid_wrap;
 
@@ -2637,11 +2653,18 @@ class ProtoContext : public logging::LoggingMixin<OPENVPN_DEBUG_PROTO,
             }
         }
 
-        // Handle data-limited keys such as Blowfish and other 64-bit block-size ciphers.
+        /**
+         * @brief Count a packet against the data limit of a 64-bit block-size cipher key
+         * @param mode Whether the packet is being encrypted or decrypted
+         * @param size Packet size in bytes
+         * @return false if @p size cannot be counted, in which case the packet must not be processed
+         */
         bool data_limit_add(const DataLimit::Mode mode, const size_t size)
         {
-            if (is_safe_conversion<DataLimit::size_type>(size))
+            if (!is_safe_conversion<DataLimit::size_type>(size))
+            {
                 return false;
+            }
             const DataLimit::State state = data_limit->add(mode, static_cast<DataLimit::size_type>(size));
             if (state > DataLimit::None)
                 data_limit_event(mode, state);
