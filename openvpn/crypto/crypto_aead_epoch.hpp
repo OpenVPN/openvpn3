@@ -51,14 +51,24 @@ class Crypto : public CryptoDCInstance
     }
 
 
-    // Encrypt/Decrypt
-    // returns true if packet ID is close to wrapping
+    /**
+     * @brief Encrypt a data channel packet in the epoch format
+     * @param buf Payload in, packet ID, ciphertext and tag out
+     * @param op32 The 32 bit op of the packet, which is part of the authenticated header
+     * @return true if the key is due for renegotiation
+     * @throws aead_epoch_error if @p op32 is missing or the work buffer is too small
+     */
     bool encrypt(BufferAllocated &buf, const unsigned char *op32) override
     {
         // only process non-null packets
         if (buf.empty())
         {
             return false;
+        }
+
+        if (op32 == nullptr)
+        {
+            throw aead_epoch_error("epoch data format requires a 32 bit op");
         }
 
         dce.check_send_iterate();
@@ -95,6 +105,15 @@ class Crypto : public CryptoDCInstance
         return dce.should_renegotiate();
     }
 
+    /**
+     * @brief Decrypt and authenticate a data channel packet in the epoch format
+     * @details On any error @p buf is emptied: the caller passes on what is left in it.
+     * @param buf Packet ID, ciphertext and tag in, payload out
+     * @param now Current time, for the replay window
+     * @param op32 The 32 bit op of the packet, or nullptr if it came with a one byte op (DATA_V1)
+     * @return Error::SUCCESS, or the reason the packet was rejected
+     * @throws aead_epoch_error if the work buffer is too small
+     */
     Error::Type decrypt(BufferAllocated &buf, const std::time_t now, const unsigned char *op32) override
     {
         // only process non-null packets but report empty packets as success
@@ -103,11 +122,10 @@ class Crypto : public CryptoDCInstance
             return Error::SUCCESS;
         }
 
-
-
-        if (buf.size() < PacketIDData::size(true))
+        // the epoch format has no DATA_V1 form, and needs room for a packet id and a tag
+        if (op32 == nullptr || buf.size() < PacketIDData::size(true) + CRYPTO_API::CipherContextAEAD::AUTH_TAG_LEN)
         {
-            /* Packet is too small to even have a packet id */
+            buf.reset_size();
             return Error::DECRYPT_ERROR;
         }
 
@@ -128,6 +146,7 @@ class Crypto : public CryptoDCInstance
         if (!decrypt_ctx)
         {
             // failed to look up the epoch. Report error.
+            buf.reset_size();
             return Error::DECRYPT_ERROR;
         }
 

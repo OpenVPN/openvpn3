@@ -1975,7 +1975,12 @@ class ProtoContext : public logging::LoggingMixin<OPENVPN_DEBUG_PROTO,
                 buf.reset_size(); // no crypto context available
         }
 
-        // data channel decrypt
+        /**
+         * @brief Decrypt, authenticate and decompress a data channel packet
+         * @details @p buf is emptied unless the data channel instance accepted the packet,
+         *          so that a non-empty buffer is always a payload to pass on.
+         * @param buf Wire packet in, payload out
+         */
         void decrypt(BufferAllocated &buf)
         {
             try
@@ -1995,6 +2000,7 @@ class ProtoContext : public logging::LoggingMixin<OPENVPN_DEBUG_PROTO,
                     if (err)
                     {
                         proto.stats->error(err);
+                        buf.reset_size();
                         if (proto.is_tcp() && (err == Error::DECRYPT_ERROR || err == Error::HMAC_ERROR))
                             invalidate(err);
                     }
