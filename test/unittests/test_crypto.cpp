@@ -19,7 +19,9 @@
 #include <openvpn/crypto/crypto_aead_epoch.hpp>
 #include <openvpn/crypto/data_epoch.hpp>
 #include <openvpn/crypto/cryptodcsel.hpp>
+#include <array>
 #include <cstring>
+#include <string_view>
 
 
 static uint8_t testkey[20] = {0x0b, 0x00};
@@ -90,7 +92,13 @@ static openvpn::Frame::Context frame_ctx()
 }
 
 
-openvpn::CryptoDCInstance::Ptr create_dctest_instance(bool use_epoch)
+/**
+ * @brief Create a data channel instance that decrypts what it encrypts
+ * @param use_epoch Whether to use the epoch data format
+ * @param cipher The data channel cipher; one that is not an AEAD is paired with HMAC-SHA256
+ * @return The keyed instance
+ */
+static openvpn::CryptoDCInstance::Ptr create_dctest_instance(bool use_epoch, openvpn::CryptoAlgs::Type cipher = openvpn::CryptoAlgs::AES_256_GCM)
 {
     openvpn::CryptoDCInstance::Ptr cryptodc;
     auto frameptr = openvpn::Frame::Ptr{new openvpn::Frame{frame_ctx()}};
@@ -98,11 +106,13 @@ openvpn::CryptoDCInstance::Ptr create_dctest_instance(bool use_epoch)
 
 
     openvpn::CryptoDCSettingsData dc;
-    dc.set_cipher(openvpn::CryptoAlgs::AES_256_GCM);
+    dc.set_cipher(cipher);
+    dc.set_digest(openvpn::CryptoAlgs::SHA256);
     dc.set_use_epoch_keys(use_epoch);
 
     openvpn::SSLLib::Ctx libctx = nullptr;
-    openvpn::CryptoDCFactory::Ptr dc_factory_sel{new openvpn::CryptoDCSelect<openvpn::SSLLib::CryptoAPI>(libctx, frameptr, statsptr, nullptr)};
+    const openvpn::StrongRandomAPI::Ptr rng{new openvpn::SSLLib::RandomAPI()};
+    const openvpn::CryptoDCFactory::Ptr dc_factory_sel{new openvpn::CryptoDCSelect<openvpn::SSLLib::CryptoAPI>(libctx, frameptr, statsptr, rng)};
 
     auto dc_factory = dc_factory_sel->new_obj(dc);
 
@@ -356,6 +366,51 @@ TEST(crypto, dcaead_epoch_data)
 {
     /* Epoch data needs more refactoring before adjusting the unit test */
     test_datachannel_crypto(true);
+}
+
+TEST(crypto, dc_cbc_hmac_data)
+{
+    openvpn::CryptoAlgs::allow_default_dc_algs<openvpn::SSLLib::CryptoAPI>(nullptr, false, true);
+    const std::time_t now = 42;
+
+    // both block sizes, since the padding is what a CBC cipher context has to get right
+    constexpr std::array cbc_ciphers{
+        openvpn::CryptoAlgs::AES_128_CBC,
+        openvpn::CryptoAlgs::AES_192_CBC,
+        openvpn::CryptoAlgs::AES_256_CBC,
+        openvpn::CryptoAlgs::DES_EDE3_CBC,
+    };
+    for (const auto cipher : cbc_ciphers)
+    {
+        if (!openvpn::SSLLib::CryptoAPI::CipherContext::is_supported(nullptr, cipher))
+        {
+            continue;
+        }
+
+        const auto *const name = openvpn::CryptoAlgs::name(cipher);
+        const auto cryptodc = create_dctest_instance(false, cipher);
+
+        constexpr std::string_view plaintext = "The quick little fox jumps over the bureaucratic hurdles";
+
+        openvpn::BufferAllocated work{2048, 0};
+        work.realign(128);
+        work.write(plaintext.data(), plaintext.size());
+
+        cryptodc->encrypt(work, nullptr);
+
+        constexpr size_t hmac_len = 32;
+        constexpr size_t pkt_counter_len = 4;
+        const size_t block_len = openvpn::CryptoAlgs::block_size(cipher);
+        const size_t iv_len = block_len;
+
+        // the packet counter and the payload are padded up to the next full block
+        const size_t ciphertext_len = (pkt_counter_len + plaintext.size() + block_len) / block_len * block_len;
+        ASSERT_EQ(work.size(), hmac_len + iv_len + ciphertext_len) << name;
+
+        ASSERT_EQ(cryptodc->decrypt(work, now, nullptr), openvpn::Error::SUCCESS) << name;
+        ASSERT_EQ(work.size(), plaintext.size()) << name;
+        EXPECT_EQ(std::memcmp(work.c_data(), plaintext.data(), plaintext.size()), 0) << name;
+    }
 }
 
 TEST(crypto, hkdf_expand_testa1)

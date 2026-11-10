@@ -140,6 +140,14 @@ class CipherContext
         return (cipher_type(alg) != nullptr);
     }
 
+    /**
+     * @brief Set the cipher up for encrypting or decrypting with a key
+     * @param libctx Unused, mbed TLS has no library context
+     * @param alg The cipher
+     * @param key The key, of the size the cipher takes
+     * @param mode ENCRYPT or DECRYPT
+     * @throws mbedtls_cipher_error if the cipher is not usable or mbed TLS rejects the setup
+     */
     void init(SSLLib::Ctx libctx,
               const CryptoAlgs::Type alg,
               const unsigned char *key,
@@ -161,6 +169,13 @@ class CipherContext
         // set key and encrypt/decrypt mode
         if (mbedtls_cipher_setkey(&ctx, key, mbedtls_cipher_get_key_bitlen(&ctx), (mbedtls_operation_t)mode) < 0)
             throw mbedtls_cipher_error("mbedtls_cipher_setkey");
+
+        // mbedtls_cipher_finish() fails in CBC mode unless the padding was chosen
+        if (mbedtls_cipher_get_cipher_mode(&ctx) == MBEDTLS_MODE_CBC
+            && mbedtls_cipher_set_padding_mode(&ctx, MBEDTLS_PADDING_PKCS7) < 0)
+        {
+            throw mbedtls_cipher_error("mbedtls_cipher_set_padding_mode");
+        }
 
         initialized = true;
     }
