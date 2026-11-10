@@ -21,12 +21,14 @@
 #include <sstream>
 #include <deque>
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <thread>
 
 #include <gmock/gmock.h>
 #include <openvpn/common/platform.hpp>
+#include <openvpn/crypto/cryptoalgs.hpp>
 #include <openvpn/ssl/sslchoose.hpp>
 #include <openvpn/client/cliproto.hpp>
 
@@ -1010,6 +1012,150 @@ static auto create_client_proto_context(ClientSSLAPI::Config::Ptr cc, Frame::Ptr
     return cp;
 }
 
+//! What a test wants of the data channel
+struct data_channel_test
+{
+    //! Data channel cipher of both ends.
+    const char *cipher = PROTO_CIPHER;
+    //! Stop once the data channel is up and has been checked in both directions.
+    bool verify = false;
+    //! With the data channel up, also check that a packet which cannot be encrypted is dropped.
+    bool verify_unencryptable_dropped = false;
+    //! With the data channel up, check instead that reaching the data limit asks for a renegotiation.
+    bool verify_data_limit_renegotiation = false;
+};
+
+namespace {
+
+/**
+ * @brief Compare a byte of a wire packet with a character of a payload
+ * @param wire The byte from the packet
+ * @param payload The character from the payload
+ * @return true if they are the same octet
+ */
+bool same_octet(const unsigned char wire, const char payload)
+{
+    return wire == static_cast<unsigned char>(payload);
+}
+
+/**
+ * @brief Check that a data channel packet is encrypted on the wire and readable by the peer
+ * @param sender The sending end
+ * @param receiver The receiving end
+ * @return true if the packet hides its payload and decrypts back to it
+ */
+bool data_channel_protects(TestProto &sender, TestProto &receiver)
+{
+    const std::string payload = "Estragon: Nothing to be done. Vladimir: I'm beginning to come round to that opinion.";
+    const std::string title = sender.proto_context.is_server() ? "Server -> Client" : "Client -> Server";
+
+    const BufferPtr packet = sender.data_encrypt_string(payload.c_str());
+    if (packet->empty())
+    {
+        std::cerr << title << ": no data channel packet was produced\n";
+        return false;
+    }
+    const unsigned char *const wire_end = packet->c_data() + packet->size();
+    if (std::search(packet->c_data(), wire_end, payload.begin(), payload.end(), same_octet) != wire_end)
+    {
+        std::cerr << title << ": data channel payload is on the wire unencrypted\n";
+        return false;
+    }
+
+    const ProtoContext::PacketType type = receiver.proto_context.packet_type(*packet);
+    if (!type.is_data())
+    {
+        std::cerr << title << ": wire packet is not a data channel packet\n";
+        return false;
+    }
+    receiver.data_decrypt(type, *packet);
+    if (!std::equal(packet->c_data(), packet->c_data() + packet->size(), payload.begin(), payload.end(), same_octet))
+    {
+        std::cerr << title << ": data channel packet did not decrypt to its payload\n";
+        return false;
+    }
+    return true;
+}
+
+/**
+ * @brief Check that a packet the data channel declines to encrypt never reaches the wire
+ * @details Forces the decline with an mss_fix that does not fit the 16 bit MSS field.
+ * @param sender The sending end, a client
+ * @return true if neither a payload packet nor an exit notify was left to send
+ */
+bool unencryptable_packet_dropped(TestProto &sender)
+{
+    sender.proto_context.conf().mss_fix = std::numeric_limits<std::uint16_t>::max() + 1U;
+    const BufferPtr packet = sender.data_encrypt_string("Vladimir: Well? Shall we go? Estragon: Yes, let's go.");
+    if (!packet->empty())
+    {
+        std::cerr << "a packet that was not encrypted was left for the wire, size=" << packet->size() << '\n';
+        return false;
+    }
+
+    // the data channel's own messages take the same path
+    sender.net_out.clear();
+    sender.proto_context.send_explicit_exit_notify();
+    if (!sender.net_out.empty())
+    {
+        std::cerr << "an exit notify that was not encrypted was sent, size=" << sender.net_out.front()->size() << '\n';
+        return false;
+    }
+    return true;
+}
+
+/**
+ * @brief Check that a key which reaches its data limit asks for a renegotiation
+ * @param sender The end that sends until the limit, on a 64-bit block cipher
+ * @param receiver The other end
+ * @return true if the sender counted a key limit renegotiation
+ */
+bool data_limit_triggers_renegotiation(TestProto &sender, TestProto &receiver)
+{
+    // the encrypt limit only applies once the peer was heard on the key
+    const BufferPtr heard = receiver.data_encrypt_string("Vladimir: Say something! Estragon: I'm trying.");
+    if (const ProtoContext::PacketType type = sender.proto_context.packet_type(*heard); type.is_data())
+    {
+        sender.data_decrypt(type, *heard);
+    }
+
+    const auto &stats = dynamic_cast<const MySessionStats &>(sender.proto_context.stat());
+    const std::string payload(300, 'x');
+    constexpr size_t give_up_after = size_t{2} * OPENVPN_BS64_DATA_LIMIT;
+    for (size_t sent = 0; sent < give_up_after; sent += payload.size())
+    {
+        sender.data_encrypt_string(payload.c_str());
+        if (stats.get_error_count(Error::N_KEY_LIMIT_RENEG) > 0)
+        {
+            return true;
+        }
+    }
+    std::cerr << "no key limit renegotiation after sending " << give_up_after << " bytes\n";
+    return false;
+}
+
+/**
+ * @brief Run the data channel checks a test asked for, on a session that is up
+ * @param config The checks the test asked for
+ * @param client The client end
+ * @param server The server end
+ * @return true if every check holds
+ */
+bool data_channel_checks_pass(const data_channel_test &config, TestProto &client, TestProto &server)
+{
+    if (config.verify_data_limit_renegotiation)
+    {
+        return data_limit_triggers_renegotiation(client, server);
+    }
+    if (!data_channel_protects(client, server) || !data_channel_protects(server, client))
+    {
+        return false;
+    }
+    return !config.verify_unencryptable_dropped || unencryptable_packet_dropped(client);
+}
+
+} // namespace
+
 // execute the unit test in one thread
 int test(const int thread_num,
          bool use_tls_ekm,
@@ -1017,7 +1163,8 @@ int test(const int thread_num,
          const std::string &tls_crypt_v2_key_fn = "",
          bool force_resend_wkc = false,
          size_t control_payload = 378,
-         size_t mssfix_ctrl = 0)
+         size_t mssfix_ctrl = 0,
+         const data_channel_test &data_channel = {})
 {
     try
     {
@@ -1057,6 +1204,7 @@ int test(const int thread_num,
             cp->dc.set_key_derivation(CryptoAlgs::KeyDerivation::TLS_EKM);
         if (mssfix_ctrl)
             cp->mssfix_ctrl = mssfix_ctrl;
+        cp->dc.set_cipher(CryptoAlgs::lookup(data_channel.cipher));
 
         // server config
         MySessionStats::Ptr serv_stats(new MySessionStats);
@@ -1091,7 +1239,7 @@ int test(const int thread_num,
         sp->remote_peer_id = 101;
 #endif
         sp->comp_ctx = CompressContext(COMP_METH, false);
-        sp->dc.set_cipher(CryptoAlgs::lookup(PROTO_CIPHER));
+        sp->dc.set_cipher(CryptoAlgs::lookup(data_channel.cipher));
         sp->dc.set_digest(CryptoAlgs::lookup(PROTO_DIGEST));
         if (use_tls_ekm)
             sp->dc.set_key_derivation(CryptoAlgs::KeyDerivation::TLS_EKM);
@@ -1220,11 +1368,28 @@ int test(const int thread_num,
                 }
 
                 // message loop
+                bool data_channel_verified = false;
                 for (j = 0; j < ITER; ++j)
                 {
+                    const bool data_channel_up = cli_proto.proto_context.data_channel_ready() && serv_proto.proto_context.data_channel_ready();
+                    if (data_channel.verify && data_channel_up)
+                    {
+                        if (!data_channel_checks_pass(data_channel, cli_proto, serv_proto))
+                        {
+                            return 1;
+                        }
+                        data_channel_verified = true;
+                        break;
+                    }
                     client_to_server.xfer(cli_proto, serv_proto);
                     server_to_client.xfer(serv_proto, cli_proto);
                     time += time_step;
+                }
+
+                if (data_channel.verify && !data_channel_verified)
+                {
+                    std::cerr << "data channel did not come up\n";
+                    return 1;
                 }
             }
             catch (const std::exception &e)
@@ -1279,12 +1444,13 @@ int test_retry(const int thread_num,
                const std::string &tls_crypt_v2_key_fn = "",
                bool force_resend_wkc = false,
                size_t control_payload = 378,
-               size_t mssfix_ctrl = 0)
+               size_t mssfix_ctrl = 0,
+               const data_channel_test &data_channel = {})
 {
     int ret = 1;
     for (int i = 0; i < n_retries; ++i)
     {
-        ret = test(thread_num, use_tls_ekm, false, tls_crypt_v2_key_fn, force_resend_wkc, control_payload, mssfix_ctrl);
+        ret = test(thread_num, use_tls_ekm, false, tls_crypt_v2_key_fn, force_resend_wkc, control_payload, mssfix_ctrl, data_channel);
         if (!ret)
             return 0;
         std::cout << "Retry " << (i + 1) << '/' << n_retries << std::endl;
@@ -1401,6 +1567,60 @@ TEST_F(ProtoUnitTest, TlsCryptV2ControlPacketCapHonored)
     EXPECT_EQ(ret, 0);
 }
 #endif
+
+/**
+ * @brief Run a session until its data channel is up and check it as asked
+ * @param data_channel The cipher and the checks
+ * @return 0 if the checks hold
+ */
+static int data_channel_test_retry(const data_channel_test &data_channel)
+{
+    return test_retry(1, N_RETRIES, false, "", false, 378, 0, data_channel);
+}
+
+TEST_F(ProtoUnitTest, DataChannelIsEncrypted)
+{
+    data_channel_test config;
+    config.verify = true;
+    EXPECT_EQ(data_channel_test_retry(config), 0);
+}
+
+// 64-bit block ciphers are the ones that get a DataLimit (CVE-2016-6329)
+TEST_F(ProtoUnitTest, DataChannelIsEncryptedWith64BitBlockCipher)
+{
+    if (!SSLLib::CryptoAPI::CipherContext::is_supported(nullptr, CryptoAlgs::DES_EDE3_CBC))
+    {
+        GTEST_SKIP_("DES-EDE3-CBC is not available in this crypto library");
+    }
+
+    data_channel_test config;
+    config.cipher = "DES-EDE3-CBC";
+    config.verify = true;
+    EXPECT_EQ(data_channel_test_retry(config), 0);
+}
+
+// The limit is what makes a 64-bit block cipher key renegotiate before it is worn out
+TEST_F(ProtoUnitTest, DataLimitTriggersRenegotiation)
+{
+    if (!SSLLib::CryptoAPI::CipherContext::is_supported(nullptr, CryptoAlgs::DES_EDE3_CBC))
+    {
+        GTEST_SKIP_("DES-EDE3-CBC is not available in this crypto library");
+    }
+
+    data_channel_test config;
+    config.cipher = "DES-EDE3-CBC";
+    config.verify = true;
+    config.verify_data_limit_renegotiation = true;
+    EXPECT_EQ(data_channel_test_retry(config), 0);
+}
+
+TEST_F(ProtoUnitTest, UnencryptablePacketIsDropped)
+{
+    data_channel_test config;
+    config.verify = true;
+    config.verify_unencryptable_dropped = true;
+    EXPECT_EQ(data_channel_test_retry(config), 0);
+}
 
 TEST_F(ProtoUnitTest, base_multiple_thread)
 {
