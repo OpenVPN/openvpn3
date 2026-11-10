@@ -18,6 +18,7 @@
 
 #include <iostream>
 #include <string>
+#include <string_view>
 #include <sstream>
 #include <deque>
 #include <algorithm>
@@ -1023,6 +1024,15 @@ struct data_channel_test
     bool verify_unencryptable_dropped = false;
     //! With the data channel up, check instead that reaching the data limit asks for a renegotiation.
     bool verify_data_limit_renegotiation = false;
+    //! Use TLS EKM key derivation and epoch data keys, which also means DATA_V2 packets.
+    bool use_epoch_keys = false;
+    //! With the data channel up, also check that a data packet naming an unknown epoch is dropped.
+    bool verify_unknown_epoch_dropped = false;
+    //! With the data channel up, also check that a DATA_V1 packet is dropped by an epoch session.
+    bool verify_data_v1_dropped = false;
+    //! Give the server a data channel that leaves bytes behind when it fails to decrypt,
+    //! and check that they are dropped all the same.
+    bool verify_decrypt_error_dropped = false;
 };
 
 namespace {
@@ -1135,6 +1145,245 @@ bool data_limit_triggers_renegotiation(TestProto &sender, TestProto &receiver)
 }
 
 /**
+ * @brief Check that a data packet naming an epoch the receiver has no key for is dropped
+ * @details Rewrites a genuine packet, so that only the epoch and what follows the packet ID differ.
+ * @param sender The end whose packet is rewritten
+ * @param receiver The receiving end
+ * @return true if the receiver hands nothing on
+ */
+bool unknown_epoch_packet_dropped(TestProto &sender, TestProto &receiver)
+{
+    constexpr size_t op_size = 4;
+    constexpr size_t packet_id_size = 8;
+    constexpr unsigned char not_compressed = 0xfa; // what the compression framing expects first
+
+    const BufferPtr packet = sender.data_encrypt_string("Pozzo: I don't seem to be able... to depart. Estragon: Such is life.");
+    if (packet->size() <= op_size + packet_id_size)
+    {
+        std::cerr << "no epoch data packet to rewrite, size=" << packet->size() << '\n';
+        return false;
+    }
+    unsigned char *const wire = packet->data();
+    wire[op_size] = 0x7f; // high byte of the epoch
+    std::fill(wire + op_size + packet_id_size, wire + packet->size(), static_cast<unsigned char>('A'));
+    wire[op_size + packet_id_size] = not_compressed;
+
+    const ProtoContext::PacketType type = receiver.proto_context.packet_type(*packet);
+    if (!type.is_data())
+    {
+        std::cerr << "rewritten packet is not a data channel packet\n";
+        return false;
+    }
+    receiver.proto_context.data_decrypt(type, *packet);
+    if (!packet->empty())
+    {
+        std::cerr << "packet with an unknown epoch was passed on, size=" << packet->size() << '\n';
+        return false;
+    }
+    return true;
+}
+
+/**
+ * @brief Check that an epoch session drops a DATA_V1 packet, which has no 32 bit op for the epoch header
+ * @param receiver The receiving end
+ * @return true if the receiver hands nothing on
+ */
+bool data_v1_packet_dropped(TestProto &receiver)
+{
+    constexpr size_t payload_size = 64;
+
+    const BufferPtr packet = BufferAllocatedRc::Create(256, 0);
+    packet->init_headroom(64);
+    packet->push_back(ProtoContext::op_compose(ProtoContext::DATA_V1, 0));
+    for (size_t count = 0; count < payload_size; ++count)
+    {
+        packet->push_back('B');
+    }
+
+    const ProtoContext::PacketType type = receiver.proto_context.packet_type(*packet);
+    if (!type.is_data())
+    {
+        return true;
+    }
+    receiver.proto_context.data_decrypt(type, *packet);
+    if (!packet->empty())
+    {
+        std::cerr << "DATA_V1 packet was passed on by an epoch session, size=" << packet->size() << '\n';
+        return false;
+    }
+    return true;
+}
+
+/**
+ * @brief A data channel that reports a failed decrypt but leaves bytes in the buffer
+ * @details Stands in for an implementation that forgets to empty the buffer on an error
+ *          return, to check that the caller does not depend on it.
+ */
+class LeavesBytesOnDecryptError : public CryptoDCInstance
+{
+  public:
+    /**
+     * @brief Wrap a working data channel instance
+     * @param inner_arg The instance that does the work
+     */
+    explicit LeavesBytesOnDecryptError(CryptoDCInstance::Ptr inner_arg)
+        : inner(std::move(inner_arg))
+    {
+    }
+
+    bool encrypt(BufferAllocated &buf, const unsigned char *op32) override
+    {
+        return inner->encrypt(buf, op32);
+    }
+
+    /**
+     * @brief Decrypt with the wrapped instance, leaving bytes behind if it fails
+     * @param buf Wire packet in, payload out
+     * @param now Time for the replay window
+     * @param op32 The 32 bit op of the packet, if it has one
+     * @return What the wrapped instance returned
+     */
+    Error::Type decrypt(BufferAllocated &buf, std::time_t now, const unsigned char *op32) override
+    {
+        const Error::Type err = inner->decrypt(buf, now, op32);
+        if (err != Error::SUCCESS)
+        {
+            // starts with what the compression framing expects, so it is not dropped there
+            constexpr std::string_view left_behind = "\xfaPozzo: I woke up one fine day as blind as Fortune.";
+            buf.reset_size();
+            buf.write(left_behind.data(), left_behind.size());
+        }
+        return err;
+    }
+
+    unsigned int defined() const override
+    {
+        return inner->defined();
+    }
+
+    void init_cipher(StaticKey &&encrypt_key, StaticKey &&decrypt_key) override
+    {
+        inner->init_cipher(std::move(encrypt_key), std::move(decrypt_key));
+    }
+
+    void init_hmac(StaticKey &&encrypt_key, StaticKey &&decrypt_key) override
+    {
+        inner->init_hmac(std::move(encrypt_key), std::move(decrypt_key));
+    }
+
+    void init_pid(const char *recv_name, const int recv_unit, const SessionStats::Ptr &recv_stats_arg) override
+    {
+        inner->init_pid(recv_name, recv_unit, recv_stats_arg);
+    }
+
+    void init_remote_peer_id(const int remote_peer_id) override
+    {
+        inner->init_remote_peer_id(remote_peer_id);
+    }
+
+    bool consider_compression(const CompressContext &comp_ctx) override
+    {
+        return inner->consider_compression(comp_ctx);
+    }
+
+    void explicit_exit_notify() override
+    {
+        inner->explicit_exit_notify();
+    }
+
+    void rekey(const RekeyType type) override
+    {
+        inner->rekey(type);
+    }
+
+  private:
+    CryptoDCInstance::Ptr inner;
+};
+
+//! Hands out LeavesBytesOnDecryptError instances around those of a working context
+class LeavesBytesOnDecryptErrorContext : public CryptoDCContext
+{
+  public:
+    /**
+     * @brief Wrap a working data channel context
+     * @param inner_arg The context that does the work
+     */
+    explicit LeavesBytesOnDecryptErrorContext(CryptoDCContext::Ptr inner_arg)
+        : CryptoDCContext(inner_arg->crypto_info().key_derivation()),
+          inner(std::move(inner_arg))
+    {
+    }
+
+    CryptoDCInstance::Ptr new_obj(const unsigned int key_id) override
+    {
+        return new LeavesBytesOnDecryptError(inner->new_obj(key_id));
+    }
+
+    CryptoDCSettingsData crypto_info() override
+    {
+        return inner->crypto_info();
+    }
+
+    size_t encap_overhead() const override
+    {
+        return inner->encap_overhead();
+    }
+
+  private:
+    CryptoDCContext::Ptr inner;
+};
+
+//! Hands out LeavesBytesOnDecryptErrorContext objects around those of a working factory
+class LeavesBytesOnDecryptErrorFactory : public CryptoDCFactory
+{
+  public:
+    /**
+     * @brief Wrap a working data channel factory
+     * @param inner_arg The factory that does the work
+     */
+    explicit LeavesBytesOnDecryptErrorFactory(CryptoDCFactory::Ptr inner_arg)
+        : inner(std::move(inner_arg))
+    {
+    }
+
+    CryptoDCContext::Ptr new_obj(const CryptoDCSettingsData settings) override
+    {
+        return new LeavesBytesOnDecryptErrorContext(inner->new_obj(settings));
+    }
+
+  private:
+    CryptoDCFactory::Ptr inner;
+};
+
+/**
+ * @brief Check that nothing is handed on when the data channel reports a failed decrypt
+ * @details The receiver has to be using LeavesBytesOnDecryptError, so that the check is
+ *          of the caller and not of the data channel implementation.
+ * @param sender The end whose packet is damaged on the way
+ * @param receiver The receiving end
+ * @return true if the receiver hands nothing on
+ */
+bool decrypt_error_packet_dropped(TestProto &sender, TestProto &receiver)
+{
+    const BufferPtr packet = sender.data_encrypt_string("Estragon: I can't go on like this. Vladimir: That's what you think.");
+    if (packet->empty())
+    {
+        std::cerr << "no data channel packet to damage\n";
+        return false;
+    }
+    packet->data()[packet->size() - 1] ^= 0x01U;
+
+    const ProtoContext::PacketType type = receiver.proto_context.packet_type(*packet);
+    receiver.data_decrypt(type, *packet);
+    if (!packet->empty())
+    {
+        std::cerr << "a packet that failed to decrypt was handed on, size=" << packet->size() << '\n';
+        return false;
+    }
+    return true;
+}
+
+/**
  * @brief Run the data channel checks a test asked for, on a session that is up
  * @param config The checks the test asked for
  * @param client The client end
@@ -1151,7 +1400,23 @@ bool data_channel_checks_pass(const data_channel_test &config, TestProto &client
     {
         return false;
     }
-    return !config.verify_unencryptable_dropped || unencryptable_packet_dropped(client);
+    if (config.verify_unencryptable_dropped && !unencryptable_packet_dropped(client))
+    {
+        return false;
+    }
+    if (config.verify_decrypt_error_dropped && !decrypt_error_packet_dropped(client, server))
+    {
+        return false;
+    }
+    if (config.verify_unknown_epoch_dropped && !unknown_epoch_packet_dropped(client, server))
+    {
+        return false;
+    }
+    if (config.verify_unknown_epoch_dropped && !unknown_epoch_packet_dropped(server, client))
+    {
+        return false;
+    }
+    return !config.verify_data_v1_dropped || data_v1_packet_dropped(server);
 }
 
 } // namespace
@@ -1205,6 +1470,13 @@ int test(const int thread_num,
         if (mssfix_ctrl)
             cp->mssfix_ctrl = mssfix_ctrl;
         cp->dc.set_cipher(CryptoAlgs::lookup(data_channel.cipher));
+        if (data_channel.use_epoch_keys)
+        {
+            cp->dc.set_key_derivation(CryptoAlgs::KeyDerivation::TLS_EKM);
+            cp->dc.set_use_epoch_keys(true);
+            cp->enable_op32 = true;
+            cp->remote_peer_id = 100;
+        }
 
         // server config
         MySessionStats::Ptr serv_stats(new MySessionStats);
@@ -1240,6 +1512,17 @@ int test(const int thread_num,
 #endif
         sp->comp_ctx = CompressContext(COMP_METH, false);
         sp->dc.set_cipher(CryptoAlgs::lookup(data_channel.cipher));
+        if (data_channel.use_epoch_keys)
+        {
+            sp->dc.set_key_derivation(CryptoAlgs::KeyDerivation::TLS_EKM);
+            sp->dc.set_use_epoch_keys(true);
+            sp->enable_op32 = true;
+            sp->remote_peer_id = 101;
+        }
+        if (data_channel.verify_decrypt_error_dropped)
+        {
+            sp->dc.set_factory(new LeavesBytesOnDecryptErrorFactory(sp->dc.factory()));
+        }
         sp->dc.set_digest(CryptoAlgs::lookup(PROTO_DIGEST));
         if (use_tls_ekm)
             sp->dc.set_key_derivation(CryptoAlgs::KeyDerivation::TLS_EKM);
@@ -1620,6 +1903,62 @@ TEST_F(ProtoUnitTest, UnencryptablePacketIsDropped)
     config.verify = true;
     config.verify_unencryptable_dropped = true;
     EXPECT_EQ(data_channel_test_retry(config), 0);
+}
+
+TEST_F(ProtoUnitTest, DecryptErrorIsDroppedWhateverTheDataChannelLeaves)
+{
+    data_channel_test config;
+    config.verify = true;
+    config.verify_decrypt_error_dropped = true;
+    EXPECT_EQ(data_channel_test_retry(config), 0);
+}
+
+TEST_F(ProtoUnitTest, DataChannelIsEncryptedWithEpochKeys)
+{
+    if (!openvpn::SSLLib::SSLAPI::support_key_material_export())
+    {
+        GTEST_SKIP_("our mbed TLS implementation does not support TLS EKM");
+    }
+
+    data_channel_test config;
+    config.cipher = "AES-256-GCM";
+    config.verify = true;
+    config.use_epoch_keys = true;
+    EXPECT_EQ(data_channel_test_retry(config), 0);
+}
+
+TEST_F(ProtoUnitTest, UnknownEpochPacketIsDropped)
+{
+    if (!openvpn::SSLLib::SSLAPI::support_key_material_export())
+    {
+        GTEST_SKIP_("our mbed TLS implementation does not support TLS EKM");
+    }
+
+    data_channel_test config;
+    config.cipher = "AES-256-GCM";
+    config.verify = true;
+    config.use_epoch_keys = true;
+    config.verify_unknown_epoch_dropped = true;
+    EXPECT_EQ(data_channel_test_retry(config), 0);
+}
+
+TEST_F(ProtoUnitTest, DataV1PacketIsDroppedByEpochSession)
+{
+    if (!openvpn::SSLLib::SSLAPI::support_key_material_export())
+    {
+        GTEST_SKIP_("our mbed TLS implementation does not support TLS EKM");
+    }
+
+    data_channel_test config;
+    config.cipher = "AES-256-GCM";
+    config.verify = true;
+    config.use_epoch_keys = true;
+    config.verify_data_v1_dropped = true;
+
+    // in a child process, since without the check the missing 32 bit op is dereferenced
+    EXPECT_EXIT(std::exit(data_channel_test_retry(config)),
+                testing::ExitedWithCode(0),
+                "");
 }
 
 TEST_F(ProtoUnitTest, base_multiple_thread)

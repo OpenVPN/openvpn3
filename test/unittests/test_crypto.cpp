@@ -413,6 +413,116 @@ TEST(crypto, dc_cbc_hmac_data)
     }
 }
 
+namespace {
+
+/**
+ * @brief Encrypt a payload with an epoch data channel instance
+ * @param cryptodc The instance, which decrypts what it encrypts
+ * @param op32 The 32 bit op the packet is authenticated with
+ * @return The packet as it follows the op on the wire
+ */
+openvpn::BufferAllocated epoch_test_packet(openvpn::CryptoDCInstance &cryptodc, const unsigned char *op32)
+{
+    constexpr std::string_view plaintext = "The quick little fox jumps over the bureaucratic hurdles";
+
+    openvpn::BufferAllocated work{2048, 0};
+    work.realign(128);
+    work.write(plaintext.data(), plaintext.size());
+    cryptodc.encrypt(work, op32);
+    return work;
+}
+
+} // namespace
+
+// A failed decrypt must leave nothing in the buffer: the caller passes on whatever is there.
+
+TEST(crypto, dcaead_epoch_unknown_epoch_empties_buffer)
+{
+    openvpn::CryptoAlgs::allow_default_dc_algs<openvpn::SSLLib::CryptoAPI>(nullptr, true, false);
+    const std::time_t now = 42;
+    const auto cryptodc = create_dctest_instance(true);
+    const unsigned char op32[]{7, 0, 0, 23};
+
+    auto work = epoch_test_packet(*cryptodc, op32);
+    work[0] = 0x7f; // high byte of the epoch
+
+    EXPECT_EQ(cryptodc->decrypt(work, now, op32), openvpn::Error::DECRYPT_ERROR);
+    EXPECT_EQ(work.size(), 0U);
+}
+
+TEST(crypto, dcaead_epoch_short_packet_empties_buffer)
+{
+    openvpn::CryptoAlgs::allow_default_dc_algs<openvpn::SSLLib::CryptoAPI>(nullptr, true, false);
+    const std::time_t now = 42;
+    const auto cryptodc = create_dctest_instance(true);
+    const unsigned char op32[]{7, 0, 0, 23};
+    const unsigned char short_packet[]{0, 1, 0, 0}; // shorter than a packet ID
+
+    openvpn::BufferAllocated work{64, 0};
+    work.write(short_packet, sizeof(short_packet));
+
+    EXPECT_EQ(cryptodc->decrypt(work, now, op32), openvpn::Error::DECRYPT_ERROR);
+    EXPECT_EQ(work.size(), 0U);
+}
+
+TEST(crypto, dcaead_epoch_packet_shorter_than_tag_empties_buffer)
+{
+    openvpn::CryptoAlgs::allow_default_dc_algs<openvpn::SSLLib::CryptoAPI>(nullptr, true, false);
+    const std::time_t now = 42;
+    const auto cryptodc = create_dctest_instance(true);
+    const std::array<unsigned char, 4> op32{7, 0, 0, 23};
+
+    auto work = epoch_test_packet(*cryptodc, op32.data());
+    work.set_size(openvpn::PacketIDData::size(true) + openvpn::SSLLib::CryptoAPI::CipherContextAEAD::AUTH_TAG_LEN - 1);
+
+    EXPECT_EQ(cryptodc->decrypt(work, now, op32.data()), openvpn::Error::DECRYPT_ERROR);
+    EXPECT_EQ(work.size(), 0U);
+}
+
+// A DATA_V1 packet has no 32 bit op, which the epoch format cannot do without. Run in a
+// child process, since without the check the missing op is dereferenced.
+
+TEST(crypto, dcaead_epoch_decrypt_without_op32_is_an_error)
+{
+    openvpn::CryptoAlgs::allow_default_dc_algs<openvpn::SSLLib::CryptoAPI>(nullptr, true, false);
+    const std::time_t now = 42;
+    const auto cryptodc = create_dctest_instance(true);
+    const unsigned char op32[]{7, 0, 0, 23};
+
+    auto work = epoch_test_packet(*cryptodc, op32);
+
+    EXPECT_EXIT(
+        {
+            const auto ret = cryptodc->decrypt(work, now, nullptr);
+            std::exit(ret == openvpn::Error::DECRYPT_ERROR && work.empty() ? 0 : 1);
+        },
+        testing::ExitedWithCode(0),
+        "");
+}
+
+TEST(crypto, dcaead_epoch_encrypt_without_op32_throws)
+{
+    openvpn::CryptoAlgs::allow_default_dc_algs<openvpn::SSLLib::CryptoAPI>(nullptr, true, false);
+    const auto cryptodc = create_dctest_instance(true);
+
+    EXPECT_EXIT(
+        {
+            // exit outside the handler, a live exception is a leak to the sanitizer
+            bool threw = false;
+            try
+            {
+                epoch_test_packet(*cryptodc, nullptr);
+            }
+            catch (const std::exception &)
+            {
+                threw = true;
+            }
+            std::exit(threw ? 0 : 1);
+        },
+        testing::ExitedWithCode(0),
+        "");
+}
+
 TEST(crypto, hkdf_expand_testa1)
 {
     /* RFC 5889 A.1 Test Case 1 */
