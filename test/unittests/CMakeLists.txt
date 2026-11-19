@@ -56,6 +56,7 @@ add_executable(coreUnitTests
         test_oob_probe.cpp
         test_oob_probe_wrap.cpp
         test_serverprober.cpp
+        test_proberank.cpp
         test_http_proxy.cpp
         test_peer_fingerprint.cpp
         test_safestr.cpp

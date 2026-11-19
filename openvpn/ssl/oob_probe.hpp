@@ -322,6 +322,20 @@ inline std::optional<ProbeReply> probe_reply_find(Buffer &buf)
     return ProbeReply::read(buf, *value_len);
 }
 
+/**
+ * Resolve the candidate-band margin in ms: how much slower than a priority
+ * group's fastest remote another may be and still be a candidate.
+ * @param announced_max_latency_diff what the fastest remote announced, 0 being
+ *        "compare me on latency alone"; which remote's value to pass is the
+ *        caller's policy
+ * @param client_margin_ms a client-configured margin, which overrides it
+ */
+inline std::uint16_t effective_margin_ms(const std::uint16_t announced_max_latency_diff,
+                                         const std::optional<std::uint16_t> &client_margin_ms)
+{
+    return client_margin_ms ? *client_margin_ms : announced_max_latency_diff;
+}
+
 } // namespace openvpn::oob
 
 #endif
