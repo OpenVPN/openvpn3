@@ -131,6 +131,16 @@ inline void incremental_copy(unsigned char *dest, const unsigned char *src, ssiz
 
 
 
+/**
+ * @brief Decompresses an LZO1X stream with bounds checks on input, output and match references.
+ * @details Every input read is checked against @p input_length, so a truncated or
+ *          hostile stream fails with an error status instead of reading past the input.
+ * @param input Compressed data.
+ * @param input_length Size of @p input in bytes; at most 65536.
+ * @param output Destination buffer.
+ * @param output_length On entry, the capacity of @p output; on return, the number of bytes written.
+ * @return LZOASYM_E_OK on success, otherwise one of the negative LZOASYM_E_* status codes.
+ */
 inline int lzo1x_decompress_safe(const unsigned char *input,
                                  size_t input_length,
                                  unsigned char *output,
@@ -151,6 +161,7 @@ inline int lzo1x_decompress_safe(const unsigned char *input,
     if (LZOASYM_UNLIKELY(input_length > 65536)) // quick fix to prevent 16MB integer overflow vulnerability
         goto input_too_large;
 
+    LZOASYM_CHECK_INPUT_OVERFLOW(1);
     if (LZOASYM_LIKELY(*input_ptr <= 17))
     {
         while (LZOASYM_LIKELY(input_ptr < input_ptr_end) && LZOASYM_LIKELY(output_ptr <= output_ptr_end))
@@ -185,6 +196,7 @@ inline int lzo1x_decompress_safe(const unsigned char *input,
                 z = *input_ptr++;
                 if (LZOASYM_UNLIKELY(z < 16))
                 {
+                    LZOASYM_CHECK_INPUT_OVERFLOW(1);
                     match_ptr = output_ptr - (1 + LZOASYM_M2_MAX_OFFSET);
                     match_ptr -= z >> 2;
                     match_ptr -= *input_ptr++ << 2;
@@ -203,6 +215,7 @@ inline int lzo1x_decompress_safe(const unsigned char *input,
             {
                 if (LZOASYM_LIKELY(z >= 64)) // LZO "M2" match (most likely)
                 {
+                    LZOASYM_CHECK_INPUT_OVERFLOW(1);
                     match_ptr = output_ptr - 1;
                     match_ptr -= (z >> 2) & 7;
                     match_ptr -= *input_ptr++ << 3;
@@ -223,6 +236,7 @@ inline int lzo1x_decompress_safe(const unsigned char *input,
                         z += 31 + *input_ptr++;
                     }
 
+                    LZOASYM_CHECK_INPUT_OVERFLOW(2);
                     match_ptr = output_ptr - 1;
                     match_ptr -= get_u16(input_ptr) >> 2;
                     input_ptr += 2;
@@ -244,6 +258,7 @@ inline int lzo1x_decompress_safe(const unsigned char *input,
                         z += 7 + *input_ptr++;
                     }
 
+                    LZOASYM_CHECK_INPUT_OVERFLOW(2);
                     match_ptr -= get_u16(input_ptr) >> 2;
                     input_ptr += 2;
                     if (LZOASYM_UNLIKELY(match_ptr == output_ptr))
@@ -252,6 +267,7 @@ inline int lzo1x_decompress_safe(const unsigned char *input,
                 }
                 else // LZO "M1" match (least likely)
                 {
+                    LZOASYM_CHECK_INPUT_OVERFLOW(1);
                     match_ptr = output_ptr - 1;
                     match_ptr -= z >> 2;
                     match_ptr -= *input_ptr++ << 2;
