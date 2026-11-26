@@ -15,9 +15,13 @@
  *
  * Before the client connects, ServerProber sends a probe request (wrapped with the
  * configured control-channel protection) to every already-resolved remote
- * endpoint, waits a short asynchronous window for the replies, and reports
- * each responding server together with its measured round-trip time. A caller
- * (the connect loop) then reorders the remote list by latency/priority.
+ * endpoint, waits asynchronously for the replies, and reports each responding
+ * server together with its measured round-trip time. A caller (the connect
+ * loop) then reorders the remote list by latency/priority.
+ *
+ * The wait ends as soon as there is nothing left to learn: when every probe has
+ * been answered, or shortly after the first reply, whichever comes first, and
+ * at the configured window if nothing answers at all.
  *
  * Socket model: one native UDP socket *per address family*, each socket_protect'd,
  * with the source port bound implicitly by the first send. The sockets are held for
@@ -77,7 +81,7 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
     struct NotifyCallback
     {
         virtual ~NotifyCallback() = default;
-        //! called once when the probe window closes, with every reply collected
+        //! called once when the probe phase ends, with every reply collected
         virtual void server_probe_done(std::vector<Result> results) = 0;
     };
 
@@ -111,8 +115,10 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
     }
 
     /**
-     * @brief Begin probing. @p cb->server_probe_done() fires exactly once, when the
-     * probe window elapses (or immediately if there is nothing to probe).
+     * @brief Begin probing. @p cb->server_probe_done() fires exactly once: when
+     * the last outstanding probe is answered, at the cut-off that the first
+     * reply brings forward, at the probe window if nothing answers, or
+     * immediately if there is nothing to probe.
      */
     void start(NotifyCallback *cb)
     {
@@ -179,12 +185,24 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
      */
     static Time::Duration elapsed_since(const std::chrono::steady_clock::time_point start)
     {
-        const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                                    std::chrono::steady_clock::now() - start)
-                                    .count();
+        return elapsed_between(start, std::chrono::steady_clock::now());
+    }
+
+    /**
+     * @brief The interval between two monotonic instants, as a Time::Duration.
+     *
+     * @param start the earlier instant
+     * @param end   the later one
+     * @return the interval, to the nearest 1/1024 s; zero if @p end precedes
+     *         @p start, which a Time::Duration cannot express
+     */
+    static Time::Duration elapsed_between(const std::chrono::steady_clock::time_point start,
+                                          const std::chrono::steady_clock::time_point end)
+    {
         // Time::Duration counts 1/1024 s; round to nearest rather than truncate.
-        const auto ticks = (elapsed_us * 1024 + 500000) / 1000000;
-        return Time::Duration::binary_ms(static_cast<Time::type>(ticks < 0 ? 0 : ticks));
+        using binary_ms = std::chrono::duration<std::int64_t, std::ratio<1, 1024>>;
+        const auto ticks = std::chrono::round<binary_ms>(end - start).count();
+        return Time::Duration::binary_ms(static_cast<Time::type>(std::max<std::int64_t>(ticks, 0)));
     }
 
     struct Target
@@ -214,6 +232,41 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
      * healthy remotes as dead. At this gap a full wave takes about 160 ms.
      */
     static constexpr unsigned int default_probe_spacing_ms = 5;
+
+    /**
+     * How much longer to wait once a reply has arrived, in ms.
+     *
+     * The grace starts at whichever happened last: the final probe going out,
+     * or the first reply coming back. Whatever has not answered by the end of
+     * it is at least this much slower than something that has, and the ranking
+     * is decided in milliseconds, so waiting on it buys nothing and delays the
+     * connection.
+     *
+     * The window remains the ceiling, for the case where nothing answers.
+     */
+    static constexpr unsigned int default_reply_grace_ms = 50;
+
+    /**
+     * @brief When to close the probe phase, as a delay from the last probe sent.
+     *
+     * Waiting out the whole window every time charges the connect path the
+     * difference between the slowest server we would have accepted and the one
+     * we are actually going to pick -- on a healthy network, nearly all of it.
+     * Once something has answered, the rest get the grace period and no more.
+     *
+     * @param first_reply how long after the last probe the first reply arrived;
+     *                    zero if it beat the last probe out, unset if nothing
+     *                    has answered yet
+     * @param window      the ceiling, also measured from the last probe sent
+     * @return the delay, from the last probe, at which to stop waiting
+     */
+    static Time::Duration reply_cutoff(const std::optional<Time::Duration> &first_reply,
+                                       const Time::Duration &window)
+    {
+        if (!first_reply)
+            return window;
+        return std::min(*first_reply + Time::Duration::milliseconds(default_reply_grace_ms), window);
+    }
 
     /**
      * Pick the first wave of probe targets from each remote's addresses.
@@ -435,11 +488,47 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
      */
     void arm_window()
     {
-        timer.expires_after(probe_window);
+        last_probe_at = std::chrono::steady_clock::now();
+        wave_sent = true;
+        if (pending.empty())
+        {
+            // nothing is outstanding: every probe has already been answered, or
+            // none of them could be sent at all
+            finish();
+            return;
+        }
+        arm_cutoff();
+    }
+
+    /**
+     * @brief (Re)arm the timer that ends the probe phase.
+     *
+     * Run when the last probe is away and again when the first reply lands,
+     * that being the only event which moves the deadline. The wait is always
+     * measured from the last probe, so re-arming can only bring the end
+     * forward, never push it out.
+     */
+    void arm_cutoff()
+    {
+        const Time::Duration cutoff = reply_cutoff(first_reply_delay(), probe_window);
+        timer.expires_after(cutoff - elapsed_since(last_probe_at));
         timer.async_wait([self = shared_from_this()](const openvpn_io::error_code &error)
                          {
                              if (!error)
                                  self->finish(); });
+    }
+
+    /**
+     * @brief How long after the last probe of the wave the first reply arrived.
+     *
+     * @return the delay, which is zero when the reply beat the last probe out
+     *         of the door; unset while nothing has answered
+     */
+    std::optional<Time::Duration> first_reply_delay() const
+    {
+        if (!first_reply_at)
+            return std::nullopt;
+        return elapsed_between(last_probe_at, *first_reply_at);
     }
 
     //! Wrap and send one probe request, recording the endpoint as pending.
@@ -548,6 +637,16 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
                                  .reply = *reply});
 
         pending.erase(it); // one result per endpoint
+
+        const bool first = !first_reply_at;
+        if (first)
+            first_reply_at = std::chrono::steady_clock::now();
+        if (!wave_sent)
+            return; // the wave is still going out; arm_window() sets the deadline
+        if (pending.empty())
+            finish(); // everything we asked has answered
+        else if (first)
+            arm_cutoff();
     }
 
     //! Close the probe window and hand the replies to the callback, once. No-op if
@@ -585,6 +684,13 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
 
     std::map<UDPEndpoint, Pending> pending;
     std::vector<Result> results;
+
+    //! when the last probe of the wave went out; the cut-off is measured from it
+    std::chrono::steady_clock::time_point last_probe_at;
+    //! when the first reply came back, if one has
+    std::optional<std::chrono::steady_clock::time_point> first_reply_at;
+    //! the whole wave is on the wire, so pending can only shrink from here on
+    bool wave_sent = false;
 
     NotifyCallback *notify_callback = nullptr;
     bool halt = false;

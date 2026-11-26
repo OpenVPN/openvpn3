@@ -569,6 +569,52 @@ TEST(ProbeTargets, EmptyInputSelectsNothing)
 }
 
 // ---------------------------------------------------------------------------
+// The cut-off.
+//
+// Pure policy again: a duration in, a duration out, both measured from the
+// moment the last probe of the wave went out. Compared raw, because the
+// ms-to-1/1024s conversion is lossy and a sum of two converted values is not
+// the conversion of their sum.
+
+namespace {
+
+constexpr auto grace_ms = ServerProber::default_reply_grace_ms;
+
+} // namespace
+
+TEST(ProbeCutoff, NothingAnsweredWaitsOutTheWindow)
+{
+    const auto window = Time::Duration::milliseconds(300);
+    EXPECT_EQ(ServerProber::reply_cutoff(std::nullopt, window).raw(), window.raw());
+}
+
+TEST(ProbeCutoff, TheGraceRunsFromTheFirstReply)
+{
+    const auto window = Time::Duration::milliseconds(300);
+    const auto first = Time::Duration::milliseconds(40);
+    EXPECT_EQ(ServerProber::reply_cutoff(first, window).raw(),
+              (first + Time::Duration::milliseconds(grace_ms)).raw());
+}
+
+TEST(ProbeCutoff, AReplyThatBeatTheLastProbeOutStartsTheGraceImmediately)
+{
+    // A probe sent early in a paced wave can be answered before the tail of
+    // that wave is even on the wire. The grace still runs from the last probe,
+    // so the remotes probed last are not charged for the pacing.
+    const auto window = Time::Duration::milliseconds(300);
+    EXPECT_EQ(ServerProber::reply_cutoff(Time::Duration(), window).raw(),
+              Time::Duration::milliseconds(grace_ms).raw());
+}
+
+TEST(ProbeCutoff, TheWindowIsStillTheCeiling)
+{
+    // A reply landing near the end of the window does not buy the stragglers
+    // extra time past it.
+    const auto window = Time::Duration::milliseconds(300);
+    EXPECT_EQ(ServerProber::reply_cutoff(Time::Duration::milliseconds(290), window).raw(), window.raw());
+}
+
+// ---------------------------------------------------------------------------
 // Paced sending.
 //
 // No assertions on wall-clock spacing: the interval only holds as finely as the
@@ -951,6 +997,18 @@ TEST(ProbeExchange, WindowStartsAfterTheLastProbeNotTheFirst)
     EXPECT_EQ(got.size(), 3u) << "the wave outlived the window and was truncated";
     for (size_t i = 0; i < fx.servers.size(); ++i)
         EXPECT_EQ(fx.servers[i]->requests_received, 1u) << "server " << i << " never probed";
+}
+
+TEST(ProbeExchange, AnsweringEveryProbeEndsTheRunWithoutTheWindow)
+{
+    // A ten-second window that nothing waits for: all three servers answer, so
+    // there is nothing left to wait for and the run ends with the last reply.
+    // run() pumps for three seconds at most and requires the callback by then,
+    // which only finishing ahead of the window satisfies.
+    ProbeFixture fx({{.priority = 1}, {.priority = 2}, {.priority = 3}});
+    const auto got = fx.run(Time::Duration::seconds(10));
+
+    EXPECT_EQ(got.size(), 3u);
 }
 
 TEST(ProbeExchange, StoppingMidWaveLeavesTheTailUnsent)
