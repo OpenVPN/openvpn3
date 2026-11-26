@@ -16,7 +16,9 @@
 
 #include "test_common.hpp"
 
+#include <algorithm>
 #include <cstdint>
+#include <iterator>
 #include <memory>
 #include <chrono>
 #include <map>
@@ -566,6 +568,115 @@ TEST(ProbeTargets, EmptyInputSelectsNothing)
 {
     EXPECT_TRUE(ServerProber::select_first_wave({}).empty());
     EXPECT_TRUE(ServerProber::select_first_wave({{}, {}}).empty());
+}
+
+// ---------------------------------------------------------------------------
+// Second-wave target selection.
+//
+// Pure policy as well: what the replies said in, addresses out. The ranking
+// itself is ProbeRank's business, so the order here is simply given.
+
+namespace {
+
+ServerProber::Result mk_reply(size_t index, std::uint16_t flags)
+{
+    return {.remote_index = index, .reply = {.flags = flags}};
+}
+
+//! The first address of every remote: what a first wave above the ceiling
+//! sends to, and so what a later wave must not send to again.
+std::vector<ServerProber::Target> fronts_of(const std::vector<std::vector<ServerProber::Target>> &grid)
+{
+    std::vector<ServerProber::Target> out;
+    out.reserve(grid.size());
+    std::ranges::transform(grid, std::back_inserter(out), [](const auto &addrs)
+                           { return addrs.front(); });
+    return out;
+}
+
+} // namespace
+
+TEST(ProbeSecondWave, AddrsEqualIsNeverProbedAgain)
+{
+    // One server reached several ways: another probe measures the same thing.
+    const auto grid = make_grid(2, 3);
+    const auto probed = fronts_of(grid);
+    const auto sel = ServerProber::select_second_wave(grid,
+                                                      {mk_reply(0, oob::reply_flag_addrs_equal), mk_reply(1, 0)},
+                                                      probed);
+
+    ASSERT_FALSE(sel.empty());
+    EXPECT_EQ(distinct_remotes(sel), 1u);
+    EXPECT_EQ(sel.front().index, 1u);
+}
+
+TEST(ProbeSecondWave, ProbeMoreIsProbedWhateverItsRank)
+{
+    // Remote 1 ranked behind remote 0, but distinct servers sit behind its
+    // name, so how the one address we happened to pick ranked says nothing
+    // about the others.
+    const auto grid = make_grid(2, 2);
+    const auto probed = fronts_of(grid);
+    const auto sel = ServerProber::select_second_wave(grid,
+                                                      {mk_reply(0, 0), mk_reply(1, oob::reply_flag_probe_more)},
+                                                      probed);
+
+    ASSERT_EQ(sel.size(), 2u);
+    EXPECT_EQ(sel.front().index, 1u) << "probe_more outranks the leader here";
+}
+
+TEST(ProbeSecondWave, TheUnflaggedGetWhatTheBudgetLeaves)
+{
+    // 40 remotes with one unprobed address each, so the cap bites. The one
+    // carrying probe_more is taken first although it ranked last, then the
+    // others in rank order until the budget runs out.
+    const auto grid = make_grid(40, 2);
+    const auto probed = fronts_of(grid);
+    std::vector<ServerProber::Result> ranked;
+    for (size_t i = 0; i < 40; ++i)
+        ranked.push_back(mk_reply(i, i == 39 ? oob::reply_flag_probe_more : 0));
+
+    const auto sel = ServerProber::select_second_wave(grid, ranked, probed);
+
+    ASSERT_EQ(sel.size(), ServerProber::max_probes_per_wave);
+    EXPECT_EQ(sel.front().index, 39u);
+    EXPECT_EQ(sel[1].index, 0u) << "then the best ranked of the rest";
+    EXPECT_EQ(sel.back().index, 30u) << "and the budget stops there";
+}
+
+TEST(ProbeSecondWave, ASilentRemoteIsNotProbedAgain)
+{
+    // Remote 1 never answered, so nothing it holds is known to be worth a
+    // packet -- unlike a blackholed family, which is its own case.
+    const auto grid = make_grid(2, 2);
+    const auto probed = fronts_of(grid);
+    const auto sel = ServerProber::select_second_wave(grid, {mk_reply(0, 0)}, probed);
+
+    ASSERT_FALSE(sel.empty());
+    EXPECT_EQ(distinct_remotes(sel), 1u);
+    EXPECT_EQ(sel.front().index, 0u);
+}
+
+TEST(ProbeSecondWave, ARemoteThatAnsweredTwiceIsTakenOnce)
+{
+    const auto grid = make_grid(1, 3);
+    const auto probed = fronts_of(grid);
+    const auto sel = ServerProber::select_second_wave(grid, {mk_reply(0, 0), mk_reply(0, 0)}, probed);
+
+    EXPECT_EQ(sel.size(), 2u) << "its two unprobed addresses, not those twice over";
+}
+
+TEST(ProbeSecondWave, NothingUnprobedSelectsNothing)
+{
+    // What the first wave covers entirely -- every configuration at or under
+    // the ceiling -- leaves no second wave to send.
+    const auto grid = make_grid(3, 1);
+    const auto probed = fronts_of(grid);
+    const std::vector<ServerProber::Result> ranked{mk_reply(0, oob::reply_flag_probe_more),
+                                                   mk_reply(1, 0),
+                                                   mk_reply(2, 0)};
+
+    EXPECT_TRUE(ServerProber::select_second_wave(grid, ranked, probed).empty());
 }
 
 // ---------------------------------------------------------------------------

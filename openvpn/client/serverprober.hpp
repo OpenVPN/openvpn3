@@ -38,6 +38,8 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <ratio>
+#include <set>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -307,6 +309,73 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
                 break;
             if (!addrs.empty())
                 out.push_back(addrs.front());
+        }
+        return out;
+    }
+
+    /**
+     * Pick the addresses worth a second probe, once the first wave has spoken.
+     *
+     * Only a reply says anything about a remote's other addresses, so only the
+     * remotes that answered are considered here; a silent one tells us nothing
+     * and gets nothing. What its reply says decides:
+     *
+     * - addrs_equal: its addresses are one server reached several ways, so
+     *   another probe would measure the same thing twice. Never sent.
+     * - probe_more: its addresses are distinct servers with their own priority
+     *   and weight, so how the one address we happened to pick ranked says
+     *   nothing about the others. Probed whatever that rank was. This departs
+     *   from the specification's "for the best remotes so far", which is the
+     *   right rule for finding a better path to a known server and the wrong
+     *   one for finding a server we have not seen.
+     * - neither: unknown, so path diversity is all there is to gain. Worth a
+     *   packet only while the budget lasts, and so taken last.
+     *
+     * Those two groups are each walked best-ranked first, which, with the cap,
+     * is what keeps the leaders ahead of the rest.
+     *
+     * @param per_remote each remote's resolved endpoints, in resolver order
+     * @param ranked     the replies the first wave collected, best first
+     * @param probed     what the first wave already sent to
+     * @return the targets to probe, never more than max_probes_per_wave
+     */
+    static std::vector<Target> select_second_wave(const std::vector<std::vector<Target>> &per_remote,
+                                                  const std::vector<Result> &ranked,
+                                                  const std::vector<Target> &probed)
+    {
+        std::map<size_t, const std::vector<Target> *> addrs_of;
+        for (const auto &addrs : per_remote)
+            if (!addrs.empty())
+                addrs_of[addrs.front().index] = &addrs;
+
+        std::set<UDPEndpoint> sent;
+        for (const auto &target : probed)
+            sent.insert(target.ep);
+
+        std::vector<Target> out;
+        std::set<size_t> taken; // a remote may have answered on more than one address
+        // probe_more first, then the rest: two passes over the same order
+        for (const bool flagged : {true, false})
+        {
+            for (const auto &r : ranked)
+            {
+                if ((r.reply.flags & oob::reply_flag_addrs_equal) != 0)
+                    continue;
+                if (((r.reply.flags & oob::reply_flag_probe_more) != 0) != flagged)
+                    continue;
+                if (!taken.insert(r.remote_index).second)
+                    continue;
+                const auto it = addrs_of.find(r.remote_index);
+                if (it == addrs_of.end())
+                    continue;
+                for (const Target &target : *it->second)
+                {
+                    if (out.size() >= max_probes_per_wave)
+                        return out;
+                    if (!sent.contains(target.ep))
+                        out.push_back(target);
+                }
+            }
         }
         return out;
     }
