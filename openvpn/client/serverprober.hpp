@@ -87,16 +87,35 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
         virtual void server_probe_done(std::vector<Result> results) = 0;
     };
 
-    //! Construct a prober for the already-resolved remotes in @p remote_list_arg,
-    //! wrapping probes with the control-channel protection from @p proto_config_arg.
-    //! Opens no socket and sends nothing; call start() to probe.
+    /**
+     * @brief Construct a prober for the already-resolved remotes in @p remote_list_arg.
+     *
+     * Opens no socket and sends nothing; call start() to probe.
+     *
+     * @param io_context_arg     the context the probing runs on
+     * @param remote_list_arg    the remotes to probe, already resolved
+     * @param proto_config_arg   the control-channel protection probes are
+     *                           wrapped with, as a real session would use
+     * @param socket_protect_arg applied to each socket opened, or nullptr
+     * @param stats_arg          where socket and protocol errors are counted
+     * @param probe_window_arg   the ceiling on the probe phase as a whole, not
+     *                           on each wave; a run normally ends at the
+     *                           earlier cut-off, see default_reply_grace_ms
+     * @param probe_spacing_arg  the gap between two probe sends; zero or less
+     *                           puts the whole wave on the wire at once
+     * @param probe_cap_arg      the ceiling on each wave. A constructor
+     *                           argument so a test can reach the behaviour
+     *                           above the ceiling without standing up 32
+     *                           servers; production has no reason to pass it.
+     */
     ServerProber(openvpn_io::io_context &io_context_arg,
                  RemoteList::Ptr remote_list_arg,
                  ProtoContext::ProtoConfig::Ptr proto_config_arg,
                  SocketProtect *socket_protect_arg,
                  SessionStats::Ptr stats_arg,
                  const Time::Duration &probe_window_arg,
-                 const Time::Duration &probe_spacing_arg = Time::Duration::milliseconds(default_probe_spacing_ms))
+                 const Time::Duration &probe_spacing_arg = Time::Duration::milliseconds(default_probe_spacing_ms),
+                 const size_t probe_cap_arg = max_probes_per_wave)
         : io_context(io_context_arg),
           remote_list(std::move(remote_list_arg)),
           proto_config(std::move(proto_config_arg)),
@@ -104,6 +123,7 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
           stats(std::move(stats_arg)),
           probe_window(probe_window_arg),
           probe_spacing(probe_spacing_arg),
+          probe_cap(probe_cap_arg),
           timer(io_context_arg),
           pace_timer(io_context_arg),
           probe_wrap(proto_config, stats)
@@ -126,14 +146,16 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
     {
         notify_callback = cb;
 
-        const std::vector<Target> targets = select_first_wave(gather_per_remote());
+        per_remote = gather_per_remote();
+        const std::vector<Target> targets = select_first_wave(per_remote, probe_cap);
         if (targets.empty())
         {
             finish();
             return;
         }
 
-        send_wave(targets); // arms the reply window once the last probe is away
+        probed = targets;   // what a second wave must not send to again
+        send_wave(targets); // the wait starts once the last probe is away
     }
 
     //! Cancel probing without invoking the callback. Sockets stay open (transferable).
@@ -248,6 +270,9 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
      */
     static constexpr unsigned int default_reply_grace_ms = 50;
 
+    //! The first wave and at most one more, however many replies ask for it.
+    static constexpr size_t max_waves = 2;
+
     /**
      * @brief When to close the probe phase, as a delay from the last probe sent.
      *
@@ -285,16 +310,18 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
      * wave draws on once the replies say which are worth a packet.
      *
      * @param per_remote each remote's resolved endpoints, in resolver order
-     * @return the targets to probe, never more than max_probes_per_wave
+     * @param cap        the ceiling, defaulting to max_probes_per_wave
+     * @return the targets to probe, never more than @p cap
      */
-    static std::vector<Target> select_first_wave(const std::vector<std::vector<Target>> &per_remote)
+    static std::vector<Target> select_first_wave(const std::vector<std::vector<Target>> &per_remote,
+                                                 const size_t cap = max_probes_per_wave)
     {
         size_t total = 0;
         for (const auto &addrs : per_remote)
             total += addrs.size();
 
         std::vector<Target> out;
-        if (total <= max_probes_per_wave)
+        if (total <= cap)
         {
             out.reserve(total);
             for (const auto &addrs : per_remote)
@@ -302,10 +329,10 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
             return out;
         }
 
-        out.reserve(std::min(per_remote.size(), max_probes_per_wave));
+        out.reserve(std::min(per_remote.size(), cap));
         for (const auto &addrs : per_remote)
         {
-            if (out.size() >= max_probes_per_wave)
+            if (out.size() >= cap)
                 break;
             if (!addrs.empty())
                 out.push_back(addrs.front());
@@ -337,11 +364,13 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
      * @param per_remote each remote's resolved endpoints, in resolver order
      * @param ranked     the replies the first wave collected, best first
      * @param probed     what the first wave already sent to
-     * @return the targets to probe, never more than max_probes_per_wave
+     * @param cap        the ceiling, defaulting to max_probes_per_wave
+     * @return the targets to probe, never more than @p cap
      */
     static std::vector<Target> select_second_wave(const std::vector<std::vector<Target>> &per_remote,
                                                   const std::vector<Result> &ranked,
-                                                  const std::vector<Target> &probed)
+                                                  const std::vector<Target> &probed,
+                                                  const size_t cap = max_probes_per_wave)
     {
         std::map<size_t, const std::vector<Target> *> addrs_of;
         for (const auto &addrs : per_remote)
@@ -370,7 +399,7 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
                     continue;
                 for (const Target &target : *it->second)
                 {
-                    if (out.size() >= max_probes_per_wave)
+                    if (out.size() >= cap)
                         return out;
                     if (!sent.contains(target.ep))
                         out.push_back(target);
@@ -506,17 +535,19 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
      */
     void send_wave(const std::vector<Target> &wave)
     {
+        ++waves_sent;
         if (probe_spacing <= Time::Duration())
         {
             for (const auto &target : wave)
                 send_probe(target);
-            arm_window();
+            last_probe_away();
             return;
         }
 
         // Short waits are only honoured at a fine system timer resolution; held
         // until the run ends, see TimerResolution.
-        resolution.emplace();
+        if (!resolution)
+            resolution.emplace();
         pacing = wave;
         pace_pos = 0;
         send_next_paced();
@@ -531,10 +562,17 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
     {
         if (halt || pace_pos >= pacing.size())
             return;
+        if (out_of_time())
+        {
+            // a later wave has run into the ceiling on the whole phase: what is
+            // left of it does not go out, and nothing more is waited for
+            finish();
+            return;
+        }
         send_probe(pacing[pace_pos++]);
         if (pace_pos >= pacing.size())
         {
-            arm_window();
+            last_probe_away();
             return;
         }
 
@@ -546,27 +584,108 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
     }
 
     /**
-     * @brief Start the window the replies have to arrive in.
+     * @brief The last probe of a wave is away; start waiting for the replies.
      *
-     * It runs from the moment the last probe is away, not the first. Pacing a
-     * full wave takes a sixth of a second, so a window started at the first
-     * probe would give the last remote that much less time to answer than the
-     * first -- and a window shorter than the wave would close before the tail
-     * had even been sent, cancelling the pacing timer and leaving those
-     * remotes unprobed and indistinguishable from silent ones.
+     * The wait runs from here, not from the first probe. Pacing a full wave
+     * takes a sixth of a second, so a window started at the first probe would
+     * give the last remote that much less time to answer than the first -- and
+     * a window shorter than the wave would close before the tail had even been
+     * sent, cancelling the pacing timer and leaving those remotes unprobed and
+     * indistinguishable from silent ones.
+     *
+     * The first wave also starts the clock on the probe phase as a whole. The
+     * window is the ceiling for every wave together, not one each, or a chain
+     * of probe_more replies would extend the connect a wave at a time.
      */
-    void arm_window()
+    void last_probe_away()
     {
         last_probe_at = std::chrono::steady_clock::now();
         wave_sent = true;
+        if (!phase_started)
+        {
+            phase_started = true;
+            phase_start = last_probe_at;
+        }
         if (pending.empty())
         {
             // nothing is outstanding: every probe has already been answered, or
             // none of them could be sent at all
-            finish();
+            wave_done();
             return;
         }
         arm_cutoff();
+    }
+
+    /**
+     * @brief The wait for the current wave is over.
+     *
+     * Sends the second wave if the replies asked for one, and otherwise
+     * reports. Only one extra wave is ever sent, however many of its own
+     * replies ask for more.
+     */
+    void wave_done()
+    {
+        if (halt || finished)
+            return;
+        if (waves_sent >= 2 || out_of_time())
+        {
+            finish();
+            return;
+        }
+        const std::vector<Target> next = select_second_wave(per_remote, ranked_so_far(), probed, probe_cap);
+        if (next.empty())
+        {
+            finish();
+            return;
+        }
+
+        probed.insert(probed.end(), next.begin(), next.end());
+        // the new wave gets its own cut-off, inside what is left of the phase
+        wave_sent = false;
+        first_reply_at.reset();
+        send_wave(next);
+    }
+
+    /**
+     * @brief The replies so far, best first.
+     *
+     * Priority and then RTT, which is how ProbeRank picks a remote's
+     * representative. Not the full ranking: the weighted-random step decides
+     * what to connect to, and what to spend the remaining probes on is a
+     * coarser question than that.
+     */
+    std::vector<Result> ranked_so_far() const
+    {
+        std::vector<Result> ranked = results;
+        std::ranges::stable_sort(ranked, [](const Result &a, const Result &b)
+                                 {
+                                     if (a.reply.priority != b.reply.priority)
+                                         return a.reply.priority < b.reply.priority;
+                                     return a.rtt < b.rtt; });
+        return ranked;
+    }
+
+    /**
+     * @brief How much of the window that bounds the whole probe phase is left.
+     *
+     * @return the remainder, or zero once the window has run out, since
+     *         Time::Duration subtraction saturates rather than going negative
+     */
+    Time::Duration phase_remaining() const
+    {
+        return probe_window - elapsed_since(phase_start);
+    }
+
+    /**
+     * @brief Whether the probe phase has run out of time.
+     *
+     * @return true once the window has elapsed; false while it still has time,
+     *         and false before the phase has started, there being no deadline
+     *         until the first wave is away
+     */
+    bool out_of_time() const
+    {
+        return phase_started && !phase_remaining().defined();
     }
 
     /**
@@ -580,11 +699,15 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
     void arm_cutoff()
     {
         const Time::Duration cutoff = reply_cutoff(first_reply_delay(), probe_window);
-        timer.expires_after(cutoff - elapsed_since(last_probe_at));
+        Time::Duration wait = cutoff - elapsed_since(last_probe_at);
+        const Time::Duration left = phase_remaining();
+        if (left < wait)
+            wait = left; // a later wave gets only what the phase has left
+        timer.expires_after(wait);
         timer.async_wait([self = shared_from_this()](const openvpn_io::error_code &error)
                          {
                              if (!error)
-                                 self->finish(); });
+                                 self->wave_done(); });
     }
 
     /**
@@ -711,9 +834,9 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
         if (first)
             first_reply_at = std::chrono::steady_clock::now();
         if (!wave_sent)
-            return; // the wave is still going out; arm_window() sets the deadline
+            return; // the wave is still going out; last_probe_away() takes over
         if (pending.empty())
-            finish(); // everything we asked has answered
+            wave_done(); // everything we asked has answered
         else if (first)
             arm_cutoff();
     }
@@ -740,6 +863,7 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
     SessionStats::Ptr stats;
     Time::Duration probe_window;
     Time::Duration probe_spacing;
+    size_t probe_cap;
 
     AsioTimer timer;
     AsioTimer pace_timer;
@@ -754,7 +878,17 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
     std::map<UDPEndpoint, Pending> pending;
     std::vector<Result> results;
 
-    //! when the last probe of the wave went out; the cut-off is measured from it
+    //! every resolved endpoint of every remote, as the waves draw on it
+    std::vector<std::vector<Target>> per_remote;
+    //! what has been probed, across every wave: a second wave does not repeat it
+    std::vector<Target> probed;
+    size_t waves_sent = 0;
+
+    //! when the first wave's last probe went out, bounding the whole phase
+    std::chrono::steady_clock::time_point phase_start;
+    bool phase_started = false;
+
+    //! when the last probe of the current wave went out; its cut-off runs from it
     std::chrono::steady_clock::time_point last_probe_at;
     //! when the first reply came back, if one has
     std::optional<std::chrono::steady_clock::time_point> first_reply_at;

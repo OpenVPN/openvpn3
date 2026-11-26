@@ -17,6 +17,7 @@
 #include "test_common.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <iterator>
 #include <memory>
@@ -78,11 +79,15 @@ class FakeProbeServer
         std::uint16_t flags = 0;
     };
 
-    FakeProbeServer(openvpn_io::io_context &io_ctx, const ProtoContext::ProtoConfig::Ptr &cfg, const SessionStats::Ptr &stats, const bool echo_request_id_arg = true, const bool v6_arg = false) // NOLINT(misc-include-cleaner) -- openvpn_io is the asio indirection used across the tree
+    //! @param port_arg the port to answer on, or 0 to be given a free one. A
+    //!                 remote's addresses all share the port its config names,
+    //!                 so covering one over both families takes the same port
+    //!                 bound twice.
+    FakeProbeServer(openvpn_io::io_context &io_ctx, const ProtoContext::ProtoConfig::Ptr &cfg, const SessionStats::Ptr &stats, const bool echo_request_id_arg = true, const bool v6_arg = false, const unsigned short port_arg = 0) // NOLINT(misc-include-cleaner) -- openvpn_io is the asio indirection used across the tree
         : v6(v6_arg), socket(io_ctx), wrap(cfg, stats), echo_request_id(echo_request_id_arg)
     {
         socket.open(v6 ? openvpn_io::ip::udp::v6() : openvpn_io::ip::udp::v4());
-        socket.bind(openvpn_io::ip::udp::endpoint(openvpn_io::ip::make_address(address()), 0));
+        socket.bind(openvpn_io::ip::udp::endpoint(openvpn_io::ip::make_address(address()), port_arg));
     }
 
     //! Loopback address this server answers on, in the form a config wants it.
@@ -1120,6 +1125,102 @@ TEST(ProbeExchange, AnsweringEveryProbeEndsTheRunWithoutTheWindow)
     const auto got = fx.run(Time::Duration::seconds(10));
 
     EXPECT_EQ(got.size(), 3u);
+}
+
+namespace {
+
+//! One resolved address, shaped like what RemoteList::set_endpoint_range()
+//! consumes, so a test can give a remote more than one address without
+//! resolving anything.
+struct FakeResolved
+{
+    openvpn_io::ip::udp::endpoint ep;
+
+    const openvpn_io::ip::udp::endpoint &endpoint() const
+    {
+        return ep;
+    }
+};
+
+} // namespace
+
+TEST(ProbeExchange, TheSecondWaveFollowsTheFlags)
+{
+    if (!ipv6_loopback_available())
+        GTEST_SKIP() << "no IPv6 loopback on this host";
+
+    openvpn_io::io_context io_ctx(1);
+    Frame::Ptr frame(new Frame(Frame::Context(512, 2048, 512, 0, 16, BufAllocFlags::NO_FLAGS)));
+    StrongRandomAPI::Ptr rng(new FakeSecureRand(0x33));
+    Time time = Time::now();
+    SessionStats::Ptr stats(new SessionStats());
+
+    // Three names, each with two addresses: the v4 loopback, which a wave
+    // capped at three takes one of per remote, and the v6 one, which only a
+    // second wave reaches. Both answer on the port the config names.
+    constexpr std::array<std::uint16_t, 3> announce{oob::reply_flag_probe_more, oob::reply_flag_addrs_equal, 0};
+    std::vector<std::unique_ptr<FakeProbeServer>> v4;
+    std::vector<std::unique_ptr<FakeProbeServer>> v6;
+    std::string cfg_text;
+    for (size_t i = 0; i < 3; ++i)
+    {
+        auto s4 = std::make_unique<FakeProbeServer>(io_ctx, make_plain_config(frame, rng, time), stats);
+        s4->reply.flags = announce[i];
+        s4->start();
+        auto s6 = std::make_unique<FakeProbeServer>(io_ctx, make_plain_config(frame, rng, time), stats, true, true, s4->port());
+        s6->reply.flags = announce[i];
+        s6->start();
+        cfg_text += "remote 127.0.0.1 ";
+        cfg_text += std::to_string(s4->port());
+        cfg_text += " udp\n";
+        v4.push_back(std::move(s4));
+        v6.push_back(std::move(s6));
+    }
+
+    OptionList cfg;
+    cfg.parse_from_config(cfg_text, nullptr);
+    cfg.update_map();
+    const RandomAPI::Ptr norng;
+    RemoteList::Ptr rl(new RemoteList(cfg, "", 0, nullptr, norng));
+    const auto v4addr = openvpn_io::ip::make_address("127.0.0.1");
+    const auto v6addr = openvpn_io::ip::make_address("::1");
+    for (size_t i = 0; i < 3; ++i)
+    {
+        // the port here is ignored: get_endpoint() takes it from the config
+        const std::vector<FakeResolved> resolved{{openvpn_io::ip::udp::endpoint(v4addr, 0)},
+                                                 {openvpn_io::ip::udp::endpoint(v6addr, 0)}};
+        rl->get_item(i)->set_endpoint_range(resolved, nullptr, 0);
+    }
+
+    const auto prober = std::make_shared<ServerProber>(io_ctx,
+                                                       rl,
+                                                       make_plain_config(frame, rng, time),
+                                                       nullptr,
+                                                       stats,
+                                                       Time::Duration::milliseconds(300),
+                                                       Time::Duration(),
+                                                       /*cap*/ 3);
+    Collector cb;
+    prober->start(&cb);
+
+    // Pump until the run reports rather than for a fixed stretch: the server
+    // that is never probed holds a receive, so the work never runs out.
+    for (int i = 0; i < 100 && !cb.done; ++i)
+        io_ctx.run_one_for(std::chrono::milliseconds(20));
+    for (auto &s : v4)
+        s->stop();
+    for (auto &s : v6)
+        s->stop();
+    prober->stop();
+    io_ctx.run();
+
+    ASSERT_TRUE(cb.done);
+    for (size_t i = 0; i < 3; ++i)
+        EXPECT_EQ(v4[i]->requests_received, 1u) << "first wave, remote " << i;
+    EXPECT_EQ(v6[0]->requests_received, 1u) << "probe_more: another server behind the same name";
+    EXPECT_EQ(v6[1]->requests_received, 0u) << "addrs_equal: the same server a second way";
+    EXPECT_EQ(v6[2]->requests_received, 1u) << "unflagged, and the budget stretched to it";
+    EXPECT_EQ(cb.results.size(), 5u) << "every probe sent was answered";
 }
 
 TEST(ProbeExchange, StoppingMidWaveLeavesTheTailUnsent)
