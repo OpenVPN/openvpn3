@@ -372,14 +372,8 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
                                                   const std::vector<Target> &probed,
                                                   const size_t cap = max_probes_per_wave)
     {
-        std::map<size_t, const std::vector<Target> *> addrs_of;
-        for (const auto &addrs : per_remote)
-            if (!addrs.empty())
-                addrs_of[addrs.front().index] = &addrs;
-
-        std::set<UDPEndpoint> sent;
-        for (const auto &target : probed)
-            sent.insert(target.ep);
+        const auto addrs_of = addresses_by_remote(per_remote);
+        const auto sent = endpoints_of(probed);
 
         std::vector<Target> out;
         std::set<size_t> taken; // a remote may have answered on more than one address
@@ -407,6 +401,124 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
             }
         }
         return out;
+    }
+
+    /**
+     * Pick the remotes worth retrying on their other address family.
+     *
+     * Blackholed IPv6 resolves, routes and drops everything, and RFC 6724 puts
+     * it first for every name. Above the ceiling each remote is probed on one
+     * family only, so every probe is lost, nothing is reported, the list is
+     * left unordered, and the connect loop then waits out a handshake timeout
+     * per remote on the dead family. Below the ceiling every address is probed
+     * and this cannot happen.
+     *
+     * A family probed with no reply at all is written off, and each remote
+     * probed there is retried at its first address in a surviving family, one
+     * address each. One reply clears a family; a family never probed is
+     * untried rather than dead, so nothing is retried when nothing answers.
+     *
+     * @param per_remote each remote's resolved endpoints, in resolver order
+     * @param replies    what has answered so far
+     * @param probed     what has been sent to
+     * @param cap        the ceiling, defaulting to max_probes_per_wave
+     * @return the targets to probe, never more than @p cap
+     */
+    static std::vector<Target> select_family_retry(const std::vector<std::vector<Target>> &per_remote,
+                                                   const std::vector<Result> &replies,
+                                                   const std::vector<Target> &probed,
+                                                   const size_t cap = max_probes_per_wave)
+    {
+        bool probed_v4 = false;
+        bool probed_v6 = false;
+        for (const Target &target : probed)
+        {
+            if (target.ep.address().is_v4())
+                probed_v4 = true;
+            else
+                probed_v6 = true;
+        }
+        bool heard_v4 = false;
+        bool heard_v6 = false;
+        for (const Result &r : replies)
+        {
+            if (r.addr.is_ipv6())
+                heard_v6 = true;
+            else
+                heard_v4 = true;
+        }
+        const bool dead_v4 = probed_v4 && !heard_v4;
+        const bool dead_v6 = probed_v6 && !heard_v6;
+        if (!dead_v4 && !dead_v6)
+            return {};
+
+        const auto addrs_of = addresses_by_remote(per_remote);
+        const auto sent = endpoints_of(probed);
+
+        std::vector<Target> out;
+        std::set<size_t> taken; // a remote may have been probed at more than one address
+        for (const Target &target : probed)
+        {
+            const bool v4 = target.ep.address().is_v4();
+            if (!(v4 ? dead_v4 : dead_v6))
+                continue;
+            if (!taken.insert(target.index).second)
+                continue;
+            const auto it = addrs_of.find(target.index);
+            if (it == addrs_of.end())
+                continue;
+            for (const Target &other : *it->second)
+            {
+                const bool other_v4 = other.ep.address().is_v4();
+                if (other_v4 == v4 || (other_v4 ? dead_v4 : dead_v6) || sent.contains(other.ep))
+                    continue;
+                if (out.size() >= cap)
+                    return out;
+                out.push_back(other);
+                break;
+            }
+        }
+        return out;
+    }
+
+    //! What a wave after the first consists of.
+    struct NextWave
+    {
+        //! what to probe, the retries first
+        std::vector<Target> targets;
+        //! how many of @ref targets, counted from its front, are family retries
+        size_t retries = 0;
+    };
+
+    /**
+     * Pick everything a wave after the first should probe.
+     *
+     * Two questions draw on one budget. Reaching a remote that answered
+     * nowhere is worth more than a second opinion on one that did, so the
+     * family retry is served first and the flag-driven picks get what it
+     * leaves. Sharing rather than giving each its own ceiling is what makes a
+     * later wave no larger than the first.
+     *
+     * @param per_remote each remote's resolved endpoints, in resolver order
+     * @param ranked     the replies so far, best first
+     * @param probed     what every earlier wave has sent to
+     * @param cap        the ceiling, defaulting to max_probes_per_wave
+     * @return the targets and how many of them are retries, never more than
+     *         @p cap in all
+     */
+    static NextWave select_next_wave(const std::vector<std::vector<Target>> &per_remote,
+                                     const std::vector<Result> &ranked,
+                                     const std::vector<Target> &probed,
+                                     const size_t cap = max_probes_per_wave)
+    {
+        std::vector<Target> targets = select_family_retry(per_remote, ranked, probed, cap);
+        const size_t retries = targets.size();
+
+        std::vector<Target> queued = probed;
+        queued.insert(queued.end(), targets.begin(), targets.end());
+        const std::vector<Target> more = select_second_wave(per_remote, ranked, queued, cap - retries);
+        targets.insert(targets.end(), more.begin(), more.end());
+        return {.targets = std::move(targets), .retries = retries};
     }
 
   private:
@@ -451,6 +563,40 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
         bool raised_ = false;
 #endif
     };
+
+    /**
+     * @brief Index each remote's address list by remote index.
+     *
+     * The order @p per_remote comes in is the order the remotes resolved in,
+     * which is not the index, so a chooser holding a remote index cannot use
+     * it as a subscript.
+     *
+     * @param per_remote each remote's resolved endpoints, in resolver order
+     * @return remote index to that remote's addresses; remotes that resolved
+     *         to nothing are absent
+     */
+    static std::map<size_t, const std::vector<Target> *> addresses_by_remote(const std::vector<std::vector<Target>> &per_remote)
+    {
+        std::map<size_t, const std::vector<Target> *> addrs_of;
+        for (const std::vector<Target> &addrs : per_remote)
+            if (!addrs.empty())
+                addrs_of[addrs.front().index] = &addrs;
+        return addrs_of;
+    }
+
+    /**
+     * @brief Collect the endpoints of @p targets, to test membership against.
+     *
+     * @param targets the targets to take the endpoints of
+     * @return their endpoints
+     */
+    static std::set<UDPEndpoint> endpoints_of(const std::vector<Target> &targets)
+    {
+        std::set<UDPEndpoint> eps;
+        for (const Target &target : targets)
+            eps.insert(target.ep);
+        return eps;
+    }
 
     struct Pending
     {
@@ -627,23 +773,47 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
     {
         if (halt || finished)
             return;
-        if (waves_sent >= 2 || out_of_time())
-        {
-            finish();
-            return;
-        }
-        const std::vector<Target> next = select_second_wave(per_remote, ranked_so_far(), probed, probe_cap);
-        if (next.empty())
+        if (waves_sent >= max_waves)
         {
             finish();
             return;
         }
 
-        probed.insert(probed.end(), next.begin(), next.end());
+        const NextWave wave = select_next_wave(per_remote, ranked_so_far(), probed, probe_cap);
+        if (wave.targets.empty())
+        {
+            finish();
+            return;
+        }
+
+        if (wave.retries != 0)
+        {
+            // A blackholed family takes the whole window to prove itself: the
+            // probes go out, nothing comes back, and the window expires having
+            // bought nothing. Charging the retry for that time would mean it
+            // could never run at all, so it starts the window again. It fires
+            // once, so the phase is still bounded -- at twice the window on a
+            // host where a family swallows everything, and in practice at the
+            // cut-off a moment after the first retry answers.
+            phase_start = std::chrono::steady_clock::now();
+        }
+        else if (out_of_time())
+        {
+            finish();
+            return;
+        }
+
+        if (wave.targets.empty())
+        {
+            finish();
+            return;
+        }
+
+        probed.insert(probed.end(), wave.targets.begin(), wave.targets.end());
         // the new wave gets its own cut-off, inside what is left of the phase
         wave_sent = false;
         first_reply_at.reset();
-        send_wave(next);
+        send_wave(wave.targets);
     }
 
     /**
