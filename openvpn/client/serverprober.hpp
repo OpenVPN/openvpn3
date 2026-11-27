@@ -322,7 +322,8 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
      * nothing a client without probing would have had, those remotes keeping
      * the configuration order they would have been tried in anyway.
      *
-     * @param per_remote each remote's resolved endpoints, in resolver order
+     * @param per_remote every remote's resolved endpoints, indexed by remote
+     *                   index; a remote with nothing to probe is an empty entry
      * @param cap        the ceiling, defaulting to max_probes_per_wave
      * @return the targets to probe, never more than @p cap
      */
@@ -374,7 +375,8 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
      * Those two groups are each walked best-ranked first, which, with the cap,
      * is what keeps the leaders ahead of the rest.
      *
-     * @param per_remote each remote's resolved endpoints, in resolver order
+     * @param per_remote every remote's resolved endpoints, indexed by remote
+     *                   index; a remote with nothing to probe is an empty entry
      * @param ranked     the replies the first wave collected, best first
      * @param probed     what the first wave already sent to
      * @param cap        the ceiling, defaulting to max_probes_per_wave
@@ -385,26 +387,26 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
                                                   const std::vector<Target> &probed,
                                                   const size_t cap = max_probes_per_wave)
     {
-        const auto addrs_of = addresses_by_remote(per_remote);
+        const auto has_flag = [](const Result &r, const std::uint16_t flag)
+        { return (r.reply.flags & flag) != 0; };
+
         const auto sent = endpoints_of(probed);
 
         std::vector<Target> out;
-        std::set<size_t> taken; // a remote may have answered on more than one address
+        std::vector<bool> taken(per_remote.size()); // a remote may have answered on more than one address
         // probe_more first, then the rest: two passes over the same order
         for (const bool flagged : {true, false})
         {
             for (const auto &r : ranked)
             {
-                if ((r.reply.flags & oob::reply_flag_addrs_equal) != 0)
+                if (has_flag(r, oob::reply_flag_addrs_equal))
                     continue;
-                if (((r.reply.flags & oob::reply_flag_probe_more) != 0) != flagged)
+                if (has_flag(r, oob::reply_flag_probe_more) != flagged)
                     continue;
-                if (!taken.insert(r.remote_index).second)
+                if (r.remote_index >= per_remote.size() || taken[r.remote_index])
                     continue;
-                const auto it = addrs_of.find(r.remote_index);
-                if (it == addrs_of.end())
-                    continue;
-                for (const Target &target : *it->second)
+                taken[r.remote_index] = true;
+                for (const Target &target : per_remote[r.remote_index])
                 {
                     if (out.size() >= cap)
                         return out;
@@ -431,7 +433,8 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
      * address each. One reply clears a family; a family never probed is
      * untried rather than dead, so nothing is retried when nothing answers.
      *
-     * @param per_remote each remote's resolved endpoints, in resolver order
+     * @param per_remote every remote's resolved endpoints, indexed by remote
+     *                   index; a remote with nothing to probe is an empty entry
      * @param replies    what has answered so far
      * @param probed     what has been sent to
      * @param cap        the ceiling, defaulting to max_probes_per_wave
@@ -442,54 +445,47 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
                                                    const std::vector<Target> &probed,
                                                    const size_t cap = max_probes_per_wave)
     {
-        bool probed_v4 = false;
-        bool probed_v6 = false;
-        for (const Target &target : probed)
-        {
-            if (target.ep.address().is_v4())
-                probed_v4 = true;
-            else
-                probed_v6 = true;
-        }
-        bool heard_v4 = false;
-        bool heard_v6 = false;
-        for (const Result &r : replies)
-        {
-            if (r.addr.is_ipv6())
-                heard_v6 = true;
-            else
-                heard_v4 = true;
-        }
+        const auto is_v4 = [](const Target &target)
+        { return target.ep.address().is_v4(); };
+        const auto is_v6 = [](const Target &target)
+        { return target.ep.address().is_v6(); };
+        const auto heard_on_v4 = [](const Result &r)
+        { return !r.addr.is_ipv6(); }; // anything not v6 counts as v4, as before
+        const auto heard_on_v6 = [](const Result &r)
+        { return r.addr.is_ipv6(); };
+
+        const bool probed_v4 = std::ranges::any_of(probed, is_v4);
+        const bool probed_v6 = std::ranges::any_of(probed, is_v6);
+        const bool heard_v4 = std::ranges::any_of(replies, heard_on_v4);
+        const bool heard_v6 = std::ranges::any_of(replies, heard_on_v6);
+
         const bool dead_v4 = probed_v4 && !heard_v4;
         const bool dead_v6 = probed_v6 && !heard_v6;
         if (!dead_v4 && !dead_v6)
             return {};
 
-        const auto addrs_of = addresses_by_remote(per_remote);
+        const auto dead = [&](const bool v4)
+        { return v4 ? dead_v4 : dead_v6; };
+
         const auto sent = endpoints_of(probed);
 
         std::vector<Target> out;
-        std::set<size_t> taken; // a remote may have been probed at more than one address
+        std::vector<bool> taken(per_remote.size()); // a remote may have been probed at more than one address
         for (const Target &target : probed)
         {
-            const bool v4 = target.ep.address().is_v4();
-            if (!(v4 ? dead_v4 : dead_v6))
+            const bool v4 = is_v4(target);
+            if (!dead(v4) || target.index >= per_remote.size() || taken[target.index])
                 continue;
-            if (!taken.insert(target.index).second)
+            taken[target.index] = true;
+
+            const auto &others = per_remote[target.index];
+            const auto other = std::ranges::find_if(others, [&](const Target &t)
+                                                    { return is_v4(t) != v4 && !dead(is_v4(t)) && !sent.contains(t.ep); });
+            if (other == others.end())
                 continue;
-            const auto it = addrs_of.find(target.index);
-            if (it == addrs_of.end())
-                continue;
-            for (const Target &other : *it->second)
-            {
-                const bool other_v4 = other.ep.address().is_v4();
-                if (other_v4 == v4 || (other_v4 ? dead_v4 : dead_v6) || sent.contains(other.ep))
-                    continue;
-                if (out.size() >= cap)
-                    return out;
-                out.push_back(other);
-                break;
-            }
+            if (out.size() >= cap)
+                return out;
+            out.push_back(*other);
         }
         return out;
     }
@@ -512,7 +508,8 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
      * leaves. Sharing rather than giving each its own ceiling is what makes a
      * later wave no larger than the first.
      *
-     * @param per_remote each remote's resolved endpoints, in resolver order
+     * @param per_remote every remote's resolved endpoints, indexed by remote
+     *                   index; a remote with nothing to probe is an empty entry
      * @param ranked     the replies so far, best first
      * @param probed     what every earlier wave has sent to
      * @param cap        the ceiling, defaulting to max_probes_per_wave
@@ -578,26 +575,6 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
     };
 
     /**
-     * @brief Index each remote's address list by remote index.
-     *
-     * The order @p per_remote comes in is the order the remotes resolved in,
-     * which is not the index, so a chooser holding a remote index cannot use
-     * it as a subscript.
-     *
-     * @param per_remote each remote's resolved endpoints, in resolver order
-     * @return remote index to that remote's addresses; remotes that resolved
-     *         to nothing are absent
-     */
-    static std::map<size_t, const std::vector<Target> *> addresses_by_remote(const std::vector<std::vector<Target>> &per_remote)
-    {
-        std::map<size_t, const std::vector<Target> *> addrs_of;
-        for (const std::vector<Target> &addrs : per_remote)
-            if (!addrs.empty())
-                addrs_of[addrs.front().index] = &addrs;
-        return addrs_of;
-    }
-
-    /**
      * @brief Collect the endpoints of @p targets, to test membership against.
      *
      * @param targets the targets to take the endpoints of
@@ -631,29 +608,30 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
      */
     std::vector<std::vector<Target>> gather_per_remote() const
     {
-        std::vector<std::vector<Target>> per_remote;
+        std::vector<std::vector<Target>> out;
         if (!remote_list)
-            return per_remote;
+            return out;
+        // One slot per remote, so a remote's index is its position here and a
+        // chooser holding an index can simply subscript. A remote with nothing
+        // to probe keeps its slot and leaves it empty.
+        out.resize(remote_list->size());
         for (size_t i = 0; i < remote_list->size(); ++i)
         {
             const RemoteList::Item::Ptr item = remote_list->get_item(i);
             if (!item || !item->transport_protocol.is_udp())
                 continue;
-            std::vector<Target> addrs;
             try
             {
                 UDPEndpoint ep;
                 for (size_t j = 0; item->get_endpoint(ep, j); ++j)
-                    addrs.push_back({i, ep});
+                    out[i].push_back({.index = i, .ep = ep});
             }
             catch (const std::exception &)
             {
-                continue; // unparsable port: skip the whole remote
+                out[i].clear(); // unparsable port: skip the whole remote
             }
-            if (!addrs.empty())
-                per_remote.push_back(std::move(addrs));
         }
-        return per_remote;
+        return out;
     }
 
     //! Lazily open (and socket_protect) the per-family socket, arming its receive.
