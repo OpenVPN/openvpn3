@@ -309,6 +309,19 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
      * Addresses left unprobed here are not discarded; they are what a later
      * wave draws on once the replies say which are worth a packet.
      *
+     * Note that the specification treats 32 as the threshold between the two
+     * strategies rather than as a ceiling: above it, it has the client send
+     * one probe to each remote, however many remotes there are. We cap the
+     * wave instead, so a configuration with more than max_probes_per_wave
+     * remotes leaves the remainder unprobed, and they fall behind every
+     * remote that answered. No later wave reaches them either, since the
+     * second wave keys off replies and the family retry off addresses already
+     * probed. The specification's governing sentence is that a client "should
+     * try to limit its probes to a reasonable amount", and a bound that does
+     * not grow with the configuration is how we read that; it also costs
+     * nothing a client without probing would have had, those remotes keeping
+     * the configuration order they would have been tried in anyway.
+     *
      * @param per_remote each remote's resolved endpoints, in resolver order
      * @param cap        the ceiling, defaulting to max_probes_per_wave
      * @return the targets to probe, never more than @p cap
