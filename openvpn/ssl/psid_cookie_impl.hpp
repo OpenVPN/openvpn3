@@ -99,9 +99,11 @@ class PsidCookieImpl : public PsidCookie
 
         if (chelp.is_clients_initial_reset())
         {
-            return is_tls_crypt_v2
-                       ? process_clients_initial_reset_tls_crypt(pkt_buf, pcaib, chelp)
-                       : process_clients_initial_reset_tls_auth(pkt_buf, pcaib);
+            if (is_tls_crypt_v2)
+                return process_clients_initial_reset_tls_crypt(pkt_buf, pcaib, chelp);
+            if (pcfg_.tls_auth_enabled())
+                return process_clients_initial_reset_tls_auth(pkt_buf, pcaib);
+            return Intercept::EARLY_DROP; // V2 reset, but tls-auth is not configured
         }
         if (is_tls_crypt_v2 && chelp.is_clients_handshake_ack_tls_crypt_v2())
         {
