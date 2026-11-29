@@ -1007,6 +1007,23 @@ TEST_F(PsidCookieTlsCryptV2OnlyTest, ControlNetValidateAcceptsTheWkcBearingPacke
     EXPECT_GT(session.recv(pkt), 0u);
 }
 
+// A cookie layer built without a tls-auth key has no tls-auth HMAC contexts, so a
+// CONTROL_HARD_RESET_CLIENT_V2 must be dropped instead of reaching the tls-auth path.
+TEST_F(PsidCookieTlsCryptV2OnlyTest, HardResetV2IsDroppedWithoutTlsAuthKey)
+{
+    auto f = make_fixture();
+    PsidCookieImpl pci(spf.get());
+
+    const unsigned char op = ProtoContext::op_compose(ProtoContext::CONTROL_HARD_RESET_CLIENT_V2, 0);
+
+    BufferAllocated opcode_only(&op, 1, BufAllocFlags::NO_FLAGS);
+    EXPECT_EQ(pci.intercept(opcode_only, f.cli_addr), PsidCookie::Intercept::EARLY_DROP);
+
+    unsigned char padded_data[101] = {op};
+    BufferAllocated padded(padded_data, sizeof(padded_data), BufAllocFlags::NO_FLAGS);
+    EXPECT_EQ(pci.intercept(padded, f.cli_addr), PsidCookie::Intercept::EARLY_DROP);
+}
+
 // The same packet on a server holding a tls-auth key as well -- what PG deploys. Such a
 // session is still TLS_AUTH when the pre-filter runs, since only decapsulate() converts it,
 // so the exemption has to be recognised in that arm too.
