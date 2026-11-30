@@ -1995,9 +1995,23 @@ class ProtoContext : public logging::LoggingMixin<OPENVPN_DEBUG_PROTO,
     class ProbeWrap
     {
       public:
-        //! Pick the wrap mode from @p config_arg and build the crypto contexts for it.
-        ProbeWrap(const ProtoConfig::Ptr &config_arg, const SessionStats::Ptr &stats)
-            : config(config_arg)
+        /**
+         * @brief Pick the wrap mode from @p config_arg and build the crypto
+         *        contexts for it.
+         *
+         * @param config_arg the control-channel configuration to wrap with
+         * @param stats      receives the packet-id receive errors
+         * @param server     which end this is. tls-crypt assigns its key directions
+         *                   by role, so the two ends must disagree here; tls-auth
+         *                   takes its direction from the config instead, so the
+         *                   ends differ by key-direction rather than by this flag.
+         *
+         * @throws proto_option_error in the server role under tls-crypt-v2: that end
+         *         wraps with the client's Kc, which the probe's WKc names and nothing
+         *         here derives, so only a config already carrying the WKc qualifies.
+         */
+        ProbeWrap(ProtoConfig::Ptr config_arg, const SessionStats::Ptr &stats, const bool server = false)
+            : config(std::move(config_arg)), is_server(server)
         {
             const ProtoConfig &c = *config;
 
@@ -2012,8 +2026,11 @@ class ProtoContext : public logging::LoggingMixin<OPENVPN_DEBUG_PROTO,
                 break;
             case TLS_CRYPT:
             case TLS_CRYPT_V2:
-                // the probe is sent by the client, so build with the client role
-                build_tls_crypt(c, false, c.tls_crypt_key, tls_crypt_send, tls_crypt_recv);
+                // Only a config carrying the WKc holds the Kc a v2 server answers with;
+                // a server key would build contexts that fail every HMAC check in silence.
+                if (server && mode == TLS_CRYPT_V2 && !c.wkc.defined())
+                    throw proto_option_error(ERR_INVALID_OPTION_CRYPTO, "tls-crypt-v2 probe cannot be answered without the client key its WKc carries");
+                build_tls_crypt(c, server, c.tls_crypt_key, tls_crypt_send, tls_crypt_recv);
                 break;
             case TLS_PLAIN:
                 break;
@@ -2036,6 +2053,10 @@ class ProtoContext : public logging::LoggingMixin<OPENVPN_DEBUG_PROTO,
          * @param buf   holds the plaintext CONTROL_V2 payload on entry, the wrapped
          *              packet on return
          * @param work  scratch buffer (used only by the tls-crypt paths)
+         *
+         * Under tls-crypt-v2 only the client sends its WKc; a server answering a
+         * probe already holds the client's Kc, which the constructor insists on, and
+         * replies as plain tls-crypt.
          */
         void wrap(BufferAllocated &buf, BufferAllocated &work)
         {
@@ -2049,7 +2070,10 @@ class ProtoContext : public logging::LoggingMixin<OPENVPN_DEBUG_PROTO,
                 wrap_tls_crypt(CONTROL_V2, buf, work, *config->frame, ta_pid_send, now_secs, hmac_size, psid_self, KEY_ID, *tls_crypt_send, nullptr);
                 break;
             case TLS_CRYPT_V2:
-                wrap_tls_crypt(CONTROL_WKC_V2, buf, work, *config->frame, ta_pid_send, now_secs, hmac_size, psid_self, KEY_ID, *tls_crypt_send, &config->wkc);
+                if (is_server)
+                    wrap_tls_crypt(CONTROL_V2, buf, work, *config->frame, ta_pid_send, now_secs, hmac_size, psid_self, KEY_ID, *tls_crypt_send, nullptr);
+                else
+                    wrap_tls_crypt(CONTROL_WKC_V2, buf, work, *config->frame, ta_pid_send, now_secs, hmac_size, psid_self, KEY_ID, *tls_crypt_send, &config->wkc);
                 break;
             case TLS_PLAIN:
                 wrap_tls_plain(CONTROL_V2, buf, psid_self, KEY_ID);
@@ -2105,6 +2129,7 @@ class ProtoContext : public logging::LoggingMixin<OPENVPN_DEBUG_PROTO,
         static constexpr unsigned int KEY_ID = 0;
 
         ProtoConfig::Ptr config;
+        bool is_server;
         TLSWrapMode mode = TLS_PLAIN;
         size_t hmac_size = 0;
 

@@ -40,6 +40,8 @@
 #include <openvpn/common/options.hpp>
 #include <openvpn/ssl/oob_probe.hpp>
 
+#include "test_oob_config.hpp"
+
 using namespace openvpn;
 using namespace std::chrono_literals;
 
@@ -47,7 +49,7 @@ namespace {
 
 // Minimal client/server ProtoConfig with no control-channel keys -> plaintext
 // wrapping. ProbeWrap only needs frame/now/rng and a stats object.
-ProtoContext::ProtoConfig::Ptr make_plain_config(Frame::Ptr frame, StrongRandomAPI::Ptr rng, Time &time)
+ProtoContext::ProtoConfig::Ptr make_plain_config(const Frame::Ptr &frame, const StrongRandomAPI::Ptr &rng, Time &time)
 {
     auto cp = ProtoContext::ProtoConfig::Ptr(new ProtoContext::ProtoConfig());
     cp->frame = frame;
@@ -81,12 +83,15 @@ class FakeProbeServer
         std::uint16_t flags = 0;
     };
 
-    //! @param port_arg the port to answer on, or 0 to be given a free one. A
-    //!                 remote's addresses all share the port its config names,
-    //!                 so covering one over both families takes the same port
-    //!                 bound twice.
-    FakeProbeServer(openvpn_io::io_context &io_ctx, const ProtoContext::ProtoConfig::Ptr &cfg, const SessionStats::Ptr &stats, const bool echo_request_id_arg = true, const bool v6_arg = false, const unsigned short port_arg = 0) // NOLINT(misc-include-cleaner) -- openvpn_io is the asio indirection used across the tree
-        : v6(v6_arg), socket(io_ctx), wrap(cfg, stats), echo_request_id(echo_request_id_arg)
+    //! @param port_arg        the port to answer on, or 0 to be given a free one. A
+    //!                        remote's addresses all share the port its config names,
+    //!                        so covering one over both families takes the same port
+    //!                        bound twice.
+    //! @param server_role_arg the role this end wraps in. False puts both ends in
+    //!                        the client role, which tls-crypt's key directions
+    //!                        then refuse to unwrap.
+    FakeProbeServer(openvpn_io::io_context &io_ctx, const ProtoContext::ProtoConfig::Ptr &cfg, const SessionStats::Ptr &stats, const bool echo_request_id_arg = true, const bool v6_arg = false, const unsigned short port_arg = 0, const bool server_role_arg = true) // NOLINT(misc-include-cleaner) -- openvpn_io is the asio indirection used across the tree
+        : v6(v6_arg), socket(io_ctx), wrap(cfg, stats, server_role_arg), echo_request_id(echo_request_id_arg)
     {
         socket.open(v6 ? openvpn_io::ip::udp::v6() : openvpn_io::ip::udp::v4());
         socket.bind(openvpn_io::ip::udp::endpoint(openvpn_io::ip::make_address(address()), port_arg));
@@ -290,6 +295,154 @@ TEST(ServerProber, PlaintextProbeRoundtrip)
     EXPECT_LE(r.rtt, Time::Duration::seconds(2)); // sane, non-garbage latency
     // the prober measures only, so the server is told it need not hold the state
     EXPECT_EQ(server.last_request_flags, oob::request_flag_probe_only);
+
+    server.stop();
+}
+
+// The probe is a control-channel packet, so it is wrapped the way the control
+// channel of a real session would be. ProbeWrap is unit-tested on its own; what
+// these cover is the prober driving it over a real socket, against a peer that
+// unwraps with the mirror of its own key material.
+namespace {
+
+// Probe one fake server in @p mode and return what the prober collected.
+std::vector<ServerProber::Result> probe_in_mode(const oob_test::WrapMode mode)
+{
+    openvpn_io::io_context io_ctx(1);
+    const Frame::Ptr frame(new Frame(Frame::Context(512, 2048, 512, 0, 16, BufAllocFlags::NO_FLAGS)));
+    // the SSL factory behind tls-crypt wants the library's own RNG: mbedTLS
+    // rejects anything that is not an MbedTLSRandom
+    const StrongRandomAPI::Ptr rng(new SSLLib::RandomAPI());
+    Time time = Time::now();
+    const SessionStats::Ptr stats(new SessionStats());
+
+    FakeProbeServer server(io_ctx, oob_test::make_oob_config(mode, frame, rng, time), stats);
+    server.start();
+
+    RemoteList::Ptr rl(new RemoteList("127.0.0.1", std::to_string(server.port()), Protocol(Protocol::UDPv4), "test"));
+    rl->get_item(0)->set_ip_addr(IP::Addr::from_string("127.0.0.1"));
+
+    const auto prober = std::make_shared<ServerProber>(io_ctx,
+                                                       rl,
+                                                       oob_test::make_oob_config(mode, frame, rng, time),
+                                                       nullptr,
+                                                       stats,
+                                                       Time::Duration::milliseconds(300));
+    Collector cb;
+    prober->start(&cb);
+    io_ctx.run();
+
+    EXPECT_TRUE(cb.done) << oob_test::wrap_mode_name(mode);
+    EXPECT_EQ(server.requests_received, 1U) << "the probe reached the server, " << oob_test::wrap_mode_name(mode);
+    server.stop();
+    return cb.results;
+}
+
+// Assert a probe round-tripped: the server unwrapped ours, and we unwrapped its
+// reply with what it announced intact.
+void expect_round_trip(const oob_test::WrapMode mode)
+{
+    const auto results = probe_in_mode(mode);
+    ASSERT_EQ(results.size(), 1U) << oob_test::wrap_mode_name(mode);
+    EXPECT_EQ(results.front().reply.priority, FakeProbeServer::REPLY_PRIORITY);
+    EXPECT_EQ(results.front().reply.weight, FakeProbeServer::REPLY_WEIGHT);
+    EXPECT_EQ(results.front().reply.connect_lifetime, FakeProbeServer::REPLY_CONNECT_LIFETIME);
+}
+
+} // namespace
+
+TEST(ServerProber, RoundTripsUnderTlsAuth)
+{
+    expect_round_trip(oob_test::WrapMode::AUTH);
+}
+
+TEST(ServerProber, RoundTripsUnderTlsCrypt)
+{
+    expect_round_trip(oob_test::WrapMode::CRYPT);
+}
+
+// No tls-crypt-v2 round trip here. The client half works -- the probe goes out
+// as CONTROL_WKC_V2 with the WKc attached, and ProbeWrap unwraps a reply -- but
+// answering one means deriving Kc from that WKc with a TLSCryptV2ServerKey,
+// which ProbeWrap does not do. A test that instead handed both ends the same key
+// would pass without exercising anything a real server could do.
+
+TEST(ServerProber, RoundTripsUnderPlaintext)
+{
+    expect_round_trip(oob_test::WrapMode::PLAIN);
+}
+
+// A server holding different key material cannot unwrap the probe, so it never
+// answers -- and an unprotected reply cannot be passed off as a protected one.
+TEST(ServerProber, AProbeIsNotAnsweredAcrossWrapModes)
+{
+    openvpn_io::io_context io_ctx(1);
+    const Frame::Ptr frame(new Frame(Frame::Context(512, 2048, 512, 0, 16, BufAllocFlags::NO_FLAGS)));
+    const StrongRandomAPI::Ptr rng(new SSLLib::RandomAPI());
+    Time time = Time::now();
+    const SessionStats::Ptr stats(new SessionStats());
+
+    // the server speaks plaintext, the prober tls-auth
+    FakeProbeServer server(io_ctx, oob_test::make_oob_config(oob_test::WrapMode::PLAIN, frame, rng, time), stats);
+    server.start();
+
+    RemoteList::Ptr rl(new RemoteList("127.0.0.1", std::to_string(server.port()), Protocol(Protocol::UDPv4), "test"));
+    rl->get_item(0)->set_ip_addr(IP::Addr::from_string("127.0.0.1"));
+
+    const auto prober = std::make_shared<ServerProber>(io_ctx,
+                                                       rl,
+                                                       oob_test::make_oob_config(oob_test::WrapMode::AUTH, frame, rng, time),
+                                                       nullptr,
+                                                       stats,
+                                                       Time::Duration::milliseconds(200));
+    Collector cb;
+    prober->start(&cb);
+    io_ctx.run();
+
+    ASSERT_TRUE(cb.done);
+    EXPECT_TRUE(cb.results.empty()) << "a mismatched wrap mode must not produce a result";
+    EXPECT_EQ(server.requests_received, 0U) << "the probe must not have reached the request parser";
+
+    server.stop();
+}
+
+// The same, by role rather than by mode: tls-crypt assigns its key directions by
+// role, so a server wrapping as a client cannot unwrap the probe either. This is
+// what the constructor's server flag exists to get right.
+TEST(ServerProber, ATlsCryptServerInTheClientRoleIsNotAnswered)
+{
+    openvpn_io::io_context io_ctx(1);
+    const Frame::Ptr frame(new Frame(Frame::Context(512, 2048, 512, 0, 16, BufAllocFlags::NO_FLAGS)));
+    const StrongRandomAPI::Ptr rng(new SSLLib::RandomAPI());
+    Time time = Time::now();
+    const SessionStats::Ptr stats(new SessionStats());
+
+    // same key material at both ends, and both wrapping as the client
+    FakeProbeServer server(io_ctx,
+                           oob_test::make_oob_config(oob_test::WrapMode::CRYPT, frame, rng, time),
+                           stats,
+                           /*echo_request_id_arg=*/true,
+                           /*v6_arg=*/false,
+                           /*port_arg=*/0,
+                           /*server_role_arg=*/false);
+    server.start();
+
+    RemoteList::Ptr rl(new RemoteList("127.0.0.1", std::to_string(server.port()), Protocol(Protocol::UDPv4), "test"));
+    rl->get_item(0)->set_ip_addr(IP::Addr::from_string("127.0.0.1"));
+
+    const auto prober = std::make_shared<ServerProber>(io_ctx,
+                                                       rl,
+                                                       oob_test::make_oob_config(oob_test::WrapMode::CRYPT, frame, rng, time),
+                                                       nullptr,
+                                                       stats,
+                                                       Time::Duration::milliseconds(200));
+    Collector cb;
+    prober->start(&cb);
+    io_ctx.run();
+
+    ASSERT_TRUE(cb.done);
+    EXPECT_TRUE(cb.results.empty()) << "a server in the wrong role must not produce a result";
+    EXPECT_EQ(server.requests_received, 0U) << "the probe must not have reached the request parser";
 
     server.stop();
 }
