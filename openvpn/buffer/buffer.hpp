@@ -43,6 +43,7 @@
 #include <cstdlib> // defines std::abort()
 #include <cstring>
 #include <algorithm>
+#include <functional>
 #include <type_traits> // for std::is_nothrow_move_constructible_v, std::remove_const, std::enable_if_t, and std::is_const_v
 
 #ifndef OPENVPN_NO_IO
@@ -128,6 +129,7 @@ class BufferException : public std::exception
         buffer_pop_back,
         buffer_set_size,
         buffer_range,
+        buffer_source_alias,
     };
 
     explicit BufferException(Status status)
@@ -183,6 +185,8 @@ class BufferException : public std::exception
             return "buffer_set_size";
         case buffer_range:
             return "buffer_range";
+        case buffer_source_alias:
+            return "buffer_source_alias";
         default:
             return "buffer_???";
         }
@@ -655,8 +659,11 @@ class ConstBufferType
 
     /**
      * @brief Write data to the buffer.
-     * @param data A pointer to the data to be written.
+     * @param data A pointer to the data to be written. Must not point into this buffer's own
+     *             storage: making room may move or free it before the copy.
      * @param size The number of T objects to be written.
+     * @throws BufferException buffer_source_alias if @p data points into this buffer, in builds
+     *         with OPENVPN_ENABLE_ASSERT.
      */
     void write(const T *data, const size_t size);
 
@@ -669,8 +676,11 @@ class ConstBufferType
 
     /**
      * @brief Prepend data to the buffer.
-     * @param data A pointer to the data to be prepended.
+     * @param data A pointer to the data to be prepended. Must not point into this buffer's own
+     *             storage: making room may move or free it before the copy.
      * @param size The number of T objects to be prepended.
+     * @throws BufferException buffer_source_alias if @p data points into this buffer, in builds
+     *         with OPENVPN_ENABLE_ASSERT.
      */
     void prepend(const T *data, const size_t size);
 
@@ -685,6 +695,8 @@ class ConstBufferType
      * @brief Allocate space for writing data to the buffer.
      * @param size The number of T objects to allocate space for.
      * @return A pointer to the allocated space in the buffer.
+     * @note The pointer is invalidated by any later call that can grow, realign or reallocate the
+     *       buffer, such as another write_alloc(), prepend_alloc(), write() or prepend().
      */
     T *write_alloc(const size_t size);
 
@@ -695,6 +707,8 @@ class ConstBufferType
      * @note This function may move the data in the buffer to make room for the prepended
      *       data. If insufficient space is available, this will throw with the strong
      *       exception guarantee.
+     * @note The pointer is invalidated by any later call that can grow, realign or reallocate the
+     *       buffer, such as another write_alloc(), prepend_alloc(), write() or prepend().
      */
     T *prepend_alloc(const size_t size);
 
@@ -775,6 +789,14 @@ class ConstBufferType
     ConstBufferType(const U *data, const size_t offset, const size_t size, const size_t capacity);
 
   private:
+    /**
+     * @brief Enforce the write() and prepend() precondition that the source is not this buffer.
+     * @details Compiles to nothing unless OPENVPN_ENABLE_ASSERT is defined.
+     * @param p The source pointer to check.
+     * @throws BufferException buffer_source_alias if @p p points into [data_, data_ + capacity_).
+     */
+    void check_source_not_own(const T *p) const;
+
     // Even though *data_ is declared as non-const, within ConstBufferType
     // we MUST always treat it as const.  But derived classes may treat it
     // as non-const as long as they passed in non-const data to begin with.
@@ -1558,10 +1580,23 @@ void ConstBufferType<T>::realign(size_t headroom)
 }
 
 template <typename T>
+void ConstBufferType<T>::check_source_not_own([[maybe_unused]] const T *p) const
+{
+#ifdef OPENVPN_ENABLE_ASSERT
+    const std::less<const T *> before;
+    if (!before(p, data_) && before(p, data_ + capacity_))
+        OPENVPN_BUFFER_THROW(buffer_source_alias);
+#endif
+}
+
+template <typename T>
 void ConstBufferType<T>::write(const T *data, const size_t size)
 {
     if (size)
+    {
+        check_source_not_own(data);
         std::memcpy(write_alloc(size), data, size * sizeof(T));
+    }
 }
 
 template <typename T>
@@ -1574,7 +1609,10 @@ template <typename T>
 void ConstBufferType<T>::prepend(const T *data, const size_t size)
 {
     if (size)
+    {
+        check_source_not_own(data);
         std::memcpy(prepend_alloc(size), data, size * sizeof(T));
+    }
 }
 
 template <typename T>

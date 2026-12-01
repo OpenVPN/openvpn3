@@ -2,6 +2,7 @@
 
 #include <openvpn/buffer/bufstr.hpp>
 
+#include <array>
 #include <cstdint>
 
 using namespace openvpn;
@@ -623,4 +624,45 @@ TEST(Buffer, ConstructZeroAtZeroCapacity)
 
     EXPECT_EQ(buf.capacity(), 0U);
     EXPECT_EQ(buf.c_data_raw(), nullptr);
+}
+
+// write() and prepend() must not be given the buffer's own storage as source:
+// making room may move or free it before the copy.
+TEST(Buffer, WriteOwnBytesIsRejected)
+{
+    BufferAllocated buf(4, BufAllocFlags::GROW);
+    buf_append_string(buf, "abcd");
+
+    EXPECT_THROW(buf.write(buf.c_data(), buf.size()), BufferException);
+    EXPECT_EQ(buf_to_string(buf), "abcd");
+}
+
+TEST(Buffer, WriteFromHeadroomIsRejected)
+{
+    BufferAllocated buf(9, BufAllocFlags::GROW);
+    buf.init_headroom(3);
+    buf_append_string(buf, "abcdef");
+
+    EXPECT_THROW(buf.write(buf.c_data_raw(), 2), BufferException);
+}
+
+TEST(Buffer, PrependOwnBytesIsRejected)
+{
+    BufferAllocated buf(8);
+    buf_append_string(buf, "abcd");
+
+    EXPECT_THROW(buf.prepend(buf.c_data() + 2, 2), BufferException);
+    EXPECT_EQ(buf_to_string(buf), "abcd");
+}
+
+// The storage check ends at capacity: a source that starts just past the end
+// of the buffer's storage is someone else's memory and must be accepted.
+TEST(Buffer, WriteFromJustPastStorageIsAccepted)
+{
+    std::array<unsigned char, 12> mem = {'-', '-', '-', '-', '-', '-', '-', '-', 'w', 'x', 'y', 'z'};
+    Buffer buf(mem.data(), 8, false);
+
+    buf.write(mem.data() + 8, 4);
+
+    EXPECT_EQ(buf_to_string(buf), "wxyz");
 }
