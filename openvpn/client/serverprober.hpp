@@ -593,6 +593,9 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
         size_t index = 0;
         std::chrono::steady_clock::time_point sent;
         std::uint64_t request_id = 0;
+        //! which wave sent this probe; a later wave is not kept open by an
+        //! earlier one's unanswered probes
+        size_t wave = 0;
     };
 
     struct RecvCtx
@@ -603,18 +606,17 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
 
     /**
      * Each UDP remote's resolved endpoints, in resolver order.
-     * @return one entry per remote that resolved to something; a remote with
-     *         no usable endpoint is left out entirely
+     * @return one entry per remote, in configuration order; a remote with no
+     *         usable endpoint keeps its slot and leaves it empty
      */
     std::vector<std::vector<Target>> gather_per_remote() const
     {
-        std::vector<std::vector<Target>> out;
         if (!remote_list)
-            return out;
+            return {};
         // One slot per remote, so a remote's index is its position here and a
         // chooser holding an index can simply subscript. A remote with nothing
         // to probe keeps its slot and leaves it empty.
-        out.resize(remote_list->size());
+        std::vector<std::vector<Target>> out(remote_list->size());
         for (size_t i = 0; i < remote_list->size(); ++i)
         {
             const RemoteList::Item::Ptr item = remote_list->get_item(i);
@@ -738,12 +740,9 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
     {
         last_probe_at = std::chrono::steady_clock::now();
         wave_sent = true;
-        if (!phase_started)
-        {
-            phase_started = true;
+        if (!phase_start)
             phase_start = last_probe_at;
-        }
-        if (pending.empty())
+        if (outstanding_this_wave() == 0)
         {
             // nothing is outstanding: every probe has already been answered, or
             // none of them could be sent at all
@@ -794,14 +793,12 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
             return;
         }
 
-        if (wave.targets.empty())
-        {
-            finish();
-            return;
-        }
-
         probed.insert(probed.end(), wave.targets.begin(), wave.targets.end());
-        // the new wave gets its own cut-off, inside what is left of the phase
+        // The new wave gets its own cut-off, inside what is left of the phase.
+        // Until it arms one the finished wave's is still running, and a paced
+        // wave does not arm anything until its last probe is away -- long
+        // enough for the old one to fire and end the run with the tail unsent.
+        timer.cancel();
         wave_sent = false;
         first_reply_at.reset();
         send_wave(wave.targets);
@@ -827,6 +824,20 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
     }
 
     /**
+     * @brief How many probes from the wave in flight are still unanswered.
+     *
+     * Counted rather than tracked, because @ref pending outlives the wave that
+     * filled it: an earlier wave's silent probes stay there so that a straggler
+     * arriving later is still recorded as a result. They must not, though, keep
+     * the current wave from ending as soon as everything it asked has answered.
+     */
+    size_t outstanding_this_wave() const
+    {
+        return static_cast<size_t>(std::ranges::count(pending, waves_sent, [](const auto &entry)
+                                                      { return entry.second.wave; }));
+    }
+
+    /**
      * @brief How much of the window that bounds the whole probe phase is left.
      *
      * @return the remainder, or zero once the window has run out, since
@@ -834,7 +845,7 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
      */
     Time::Duration phase_remaining() const
     {
-        return probe_window - elapsed_since(phase_start);
+        return probe_window - elapsed_since(phase_start.value_or(std::chrono::steady_clock::now()));
     }
 
     /**
@@ -846,7 +857,7 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
      */
     bool out_of_time() const
     {
-        return phase_started && !phase_remaining().defined();
+        return phase_start && !phase_remaining().defined();
     }
 
     /**
@@ -859,15 +870,16 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
      */
     void arm_cutoff()
     {
-        const Time::Duration cutoff = reply_cutoff(first_reply_delay(), probe_window);
-        Time::Duration wait = cutoff - elapsed_since(last_probe_at);
-        const Time::Duration left = phase_remaining();
-        if (left < wait)
-            wait = left; // a later wave gets only what the phase has left
+        // a later wave gets only what the phase has left
+        const Time::Duration wait = std::min(reply_cutoff(first_reply_delay(), probe_window) - elapsed_since(last_probe_at),
+                                             phase_remaining());
         timer.expires_after(wait);
-        timer.async_wait([self = shared_from_this()](const openvpn_io::error_code &error)
+        timer.async_wait([self = shared_from_this(), wave = waves_sent](const openvpn_io::error_code &error)
                          {
-                             if (!error)
+                             // cancelling does not unqueue a handler that has already
+                             // fired, so a cut-off belonging to a finished wave has to
+                             // recognise itself and stand down
+                             if (!error && wave == self->waves_sent)
                                  self->wave_done(); });
     }
 
@@ -912,7 +924,7 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
         BufferAllocated work;
         probe_wrap.wrap(buf, work);
 
-        pending[target.ep] = Pending{.index = target.index, .sent = std::chrono::steady_clock::now(), .request_id = req.request_id};
+        pending[target.ep] = Pending{.index = target.index, .sent = std::chrono::steady_clock::now(), .request_id = req.request_id, .wave = waves_sent};
 
         openvpn_io::error_code ec;
         s->send_to(buf.const_buffer(), target.ep, 0, ec);
@@ -989,15 +1001,23 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
                                  .rtt = rtt,
                                  .reply = *reply});
 
+        const bool this_wave = it->second.wave == waves_sent;
         pending.erase(it); // one result per endpoint
+
+        // An earlier wave's reply is worth keeping -- it is a reachable remote
+        // either way -- but the current wave's cut-off is reasoning about the
+        // probes the current wave sent, and this is not one of them. Taken as
+        // the wave's first reply it would start a grace that had already run.
+        if (!this_wave)
+            return;
 
         const bool first = !first_reply_at;
         if (first)
             first_reply_at = std::chrono::steady_clock::now();
         if (!wave_sent)
             return; // the wave is still going out; last_probe_away() takes over
-        if (pending.empty())
-            wave_done(); // everything we asked has answered
+        if (outstanding_this_wave() == 0)
+            wave_done(); // everything this wave asked has answered
         else if (first)
             arm_cutoff();
     }
@@ -1036,6 +1056,8 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
     std::unique_ptr<UDPSocket> sock_v4;
     std::unique_ptr<UDPSocket> sock_v6;
 
+    //! every probe still unanswered, across every wave: an earlier wave's
+    //! entries stay so a late reply is still recorded, tagged with their wave
     std::map<UDPEndpoint, Pending> pending;
     std::vector<Result> results;
 
@@ -1045,9 +1067,9 @@ class ServerProber : public std::enable_shared_from_this<ServerProber>
     std::vector<Target> probed;
     size_t waves_sent = 0;
 
-    //! when the first wave's last probe went out, bounding the whole phase
-    std::chrono::steady_clock::time_point phase_start;
-    bool phase_started = false;
+    //! when the first wave's last probe went out, bounding the whole phase;
+    //! unset until then
+    std::optional<std::chrono::steady_clock::time_point> phase_start;
 
     //! when the last probe of the current wave went out; its cut-off runs from it
     std::chrono::steady_clock::time_point last_probe_at;
