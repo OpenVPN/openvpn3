@@ -40,6 +40,7 @@
 #include <openvpn/ssl/oob_probe.hpp>
 
 using namespace openvpn;
+using namespace std::chrono_literals;
 
 namespace {
 
@@ -108,6 +109,8 @@ class FakeProbeServer
 
     void stop()
     {
+        for (auto &t : delayed)
+            t->cancel();
         openvpn_io::error_code ec;
         socket.close(ec);
     }
@@ -117,6 +120,9 @@ class FakeProbeServer
 
     //! Receive but never answer, as an address that is simply not there.
     bool silent = false;
+
+    //! Answer this long after the request arrives, as a distant server would.
+    std::chrono::milliseconds reply_delay{0};
 
     //! flags of the last probe request received, for the caller to assert on
     std::uint32_t last_request_flags = 0;
@@ -185,8 +191,22 @@ class FakeProbeServer
         BufferAllocated rwork;
         wrap.wrap(rbuf, rwork);
 
-        openvpn_io::error_code ec;
-        socket.send_to(rbuf.const_buffer(), sender, 0, ec);
+        if (reply_delay <= 0ms)
+        {
+            openvpn_io::error_code ec;
+            socket.send_to(rbuf.const_buffer(), sender, 0, ec);
+            return;
+        }
+        // delayed owns the timer and stop() cancels every one of them, so the
+        // handler does not have to hold it alive and nothing here is copied
+        auto &timer = delayed.emplace_back(std::make_shared<openvpn_io::steady_timer>(socket.get_executor()));
+        timer->expires_after(reply_delay);
+        timer->async_wait([this, reply = std::make_shared<BufferAllocated>(std::move(rbuf)), sender](const openvpn_io::error_code &error)
+                          {
+                              if (error)
+                                  return;
+                              openvpn_io::error_code ec;
+                              socket.send_to(reply->const_buffer(), sender, 0, ec); });
     }
 
     // declared before the socket: the constructor body opens it by family
@@ -195,6 +215,7 @@ class FakeProbeServer
     openvpn_io::ip::udp::socket socket;
     ProtoContext::ProbeWrap wrap;
     bool echo_request_id;
+    std::vector<std::shared_ptr<openvpn_io::steady_timer>> delayed;
 };
 
 struct Collector : public ServerProber::NotifyCallback
@@ -1328,11 +1349,11 @@ struct FakeResolved
 
 } // namespace
 
-TEST(ProbeExchange, TheSecondWaveFollowsTheFlags)
-{
-    if (!ipv6_loopback_available())
-        GTEST_SKIP() << "no IPv6 loopback on this host";
+namespace {
 
+// The second wave follows the flags, at a given probe spacing.
+void check_second_wave_follows_the_flags(const Time::Duration &spacing)
+{
     openvpn_io::io_context io_ctx(1);
     Frame::Ptr frame(new Frame(Frame::Context(512, 2048, 512, 0, 16, BufAllocFlags::NO_FLAGS)));
     StrongRandomAPI::Ptr rng(new FakeSecureRand(0x33));
@@ -1382,7 +1403,7 @@ TEST(ProbeExchange, TheSecondWaveFollowsTheFlags)
                                                        nullptr,
                                                        stats,
                                                        Time::Duration::milliseconds(300),
-                                                       Time::Duration(),
+                                                       spacing,
                                                        /*cap*/ 3);
     Collector cb;
     prober->start(&cb);
@@ -1405,6 +1426,24 @@ TEST(ProbeExchange, TheSecondWaveFollowsTheFlags)
     EXPECT_EQ(v6[1]->requests_received, 0u) << "addrs_equal: the same server a second way";
     EXPECT_EQ(v6[2]->requests_received, 1u) << "unflagged, and the budget stretched to it";
     EXPECT_EQ(cb.results.size(), 5u) << "every probe sent was answered";
+}
+
+} // namespace
+
+TEST(ProbeExchange, TheSecondWaveFollowsTheFlags)
+{
+    if (!ipv6_loopback_available())
+        GTEST_SKIP() << "no IPv6 loopback on this host";
+    check_second_wave_follows_the_flags(Time::Duration());
+}
+
+// Paced, the second wave is still going out when the first wave's cut-off
+// comes due, so that timer has to be gone by the time the second wave starts.
+TEST(ProbeExchange, APacedSecondWaveIsSentInFull)
+{
+    if (!ipv6_loopback_available())
+        GTEST_SKIP() << "no IPv6 loopback on this host";
+    check_second_wave_follows_the_flags(Time::Duration::milliseconds(60));
 }
 
 TEST(ProbeExchange, ABlackholedFamilyIsRetriedOnTheOther)
@@ -1536,4 +1575,72 @@ TEST(ProbeExchange, StoppingMidWaveLeavesTheTailUnsent)
     EXPECT_EQ(servers[0]->requests_received, 1u) << "the first probe had already gone";
     EXPECT_EQ(servers[1]->requests_received, 0u) << "the tail must not be sent after stop()";
     EXPECT_EQ(servers[2]->requests_received, 0u);
+}
+
+// The second wave's grace runs from its own first reply. A first-wave server
+// answering late, after its own wave was cut off, is not that reply.
+TEST(ProbeExchange, ALateFirstWaveReplyDoesNotStartTheSecondWavesGrace)
+{
+    if (!ipv6_loopback_available())
+        GTEST_SKIP() << "no IPv6 loopback on this host";
+
+    openvpn_io::io_context io_ctx(1);
+    Frame::Ptr frame(new Frame(Frame::Context(512, 2048, 512, 0, 16, BufAllocFlags::NO_FLAGS)));
+    StrongRandomAPI::Ptr rng(new FakeSecureRand(0x33));
+    Time time = Time::now();
+    SessionStats::Ptr stats(new SessionStats());
+
+    // Remote 0 answers at once on v4 with probe_more; its v6 address, which only
+    // the second wave reaches, answers 250 ms after being asked. Remote 1
+    // answers 100 ms late: after the first wave's 50 ms grace, but before
+    // remote 0's v6 address does.
+    auto a4 = std::make_unique<FakeProbeServer>(io_ctx, make_plain_config(frame, rng, time), stats);
+    a4->reply.flags = oob::reply_flag_probe_more;
+    a4->start();
+    auto a6 = std::make_unique<FakeProbeServer>(io_ctx, make_plain_config(frame, rng, time), stats, true, true, a4->port());
+    a6->reply_delay = 250ms;
+    a6->start();
+    auto late = std::make_unique<FakeProbeServer>(io_ctx, make_plain_config(frame, rng, time), stats);
+    late->reply_delay = 100ms;
+    late->start();
+
+    OptionList cfg;
+    cfg.parse_from_config("remote 127.0.0.1 " + std::to_string(a4->port()) + " udp\n"
+                              + "remote 127.0.0.1 " + std::to_string(late->port()) + " udp\n",
+                          nullptr);
+    cfg.update_map();
+    const RandomAPI::Ptr norng;
+    RemoteList::Ptr rl(new RemoteList(cfg, "", 0, nullptr, norng));
+    const auto v4addr = openvpn_io::ip::make_address("127.0.0.1");
+    const auto v6addr = openvpn_io::ip::make_address("::1");
+    const std::vector<FakeResolved> both{{openvpn_io::ip::udp::endpoint(v4addr, 0)},
+                                         {openvpn_io::ip::udp::endpoint(v6addr, 0)}};
+    rl->get_item(0)->set_endpoint_range(both, nullptr, 0);
+    const std::vector<FakeResolved> v4only{{openvpn_io::ip::udp::endpoint(v4addr, 0)}};
+    rl->get_item(1)->set_endpoint_range(v4only, nullptr, 0);
+
+    // cap 2 against three addresses: the first wave takes one per remote
+    const auto prober = std::make_shared<ServerProber>(io_ctx,
+                                                       rl,
+                                                       make_plain_config(frame, rng, time),
+                                                       nullptr,
+                                                       stats,
+                                                       Time::Duration::milliseconds(1000),
+                                                       Time::Duration(),
+                                                       /*cap*/ 2);
+    Collector cb;
+    prober->start(&cb);
+    for (int i = 0; i < 200 && !cb.done; ++i)
+        io_ctx.run_one_for(std::chrono::milliseconds(20));
+    a4->stop();
+    a6->stop();
+    late->stop();
+    prober->stop();
+    io_ctx.run();
+
+    ASSERT_TRUE(cb.done);
+    EXPECT_EQ(a6->requests_received, 1u) << "probe_more sent the second wave to it";
+    const bool heard_a6 = std::ranges::any_of(cb.results, [](const ServerProber::Result &r)
+                                              { return r.remote_index == 0 && r.addr.is_ipv6(); });
+    EXPECT_TRUE(heard_a6) << "its reply was the second wave's first";
 }
