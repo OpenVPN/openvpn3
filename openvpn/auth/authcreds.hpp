@@ -22,6 +22,7 @@
 #include <openvpn/common/unicode.hpp>
 #include <openvpn/buffer/safestr.hpp>
 #include <openvpn/auth/validatecreds.hpp>
+#include <openvpn/ssl/tls_session_info.hpp>
 
 namespace openvpn {
 
@@ -30,11 +31,20 @@ class AuthCreds : public RC<thread_unsafe_refcount>
   public:
     using Ptr = RCPtr<AuthCreds>;
 
+    /**
+     * @brief Build the credentials a client sent to the server
+     * @param username_arg   username sent by the client
+     * @param password_arg   password sent by the client
+     * @param peer_info_str  peer info (IV_* variables) sent by the client
+     * @param tls_info_arg   control channel parameters of the TLS session that carried them
+     */
     AuthCreds(std::string &&username_arg,
               SafeString &&password_arg,
-              const std::string &peer_info_str)
+              const std::string &peer_info_str,
+              TLSSessionInfo tls_info_arg)
         : username(std::move(username_arg)),
-          password(std::move(password_arg))
+          password(std::move(password_arg)),
+          tls_info(std::move(tls_info_arg))
     {
         peer_info.parse_from_peer_info(peer_info_str, nullptr);
         peer_info.update_map();
@@ -84,6 +94,13 @@ class AuthCreds : public RC<thread_unsafe_refcount>
         {
             os << "pass: (non-empty)\n";
         }
+        if (!tls_info.empty())
+        {
+            os << "tls: " << tls_info.version << ' ' << tls_info.cipher_suite;
+            if (!tls_info.group.empty())
+                os << ' ' << tls_info.group;
+            os << '\n';
+        }
         os << "peer info:\n";
         os << peer_info.render(Option::RENDER_BRACKET | Option::RENDER_NUMBER);
         return os.str();
@@ -92,6 +109,7 @@ class AuthCreds : public RC<thread_unsafe_refcount>
     std::string username;
     SafeString password;
     OptionList peer_info;
+    TLSSessionInfo tls_info; ///< server side: the TLS session the credentials arrived on
 };
 
 } // namespace openvpn

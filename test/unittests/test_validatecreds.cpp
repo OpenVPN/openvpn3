@@ -3,11 +3,13 @@
 #include "test_common.hpp"
 
 #include <iostream>
+#include <utility>
 #include <openvpn/common/size.hpp>
 #include <openvpn/common/exception.hpp>
 
 #include <openvpn/auth/validatecreds.hpp>
 #include <openvpn/auth/authcreds.hpp>
+#include <openvpn/ssl/tls_session_info.hpp>
 
 using namespace openvpn;
 
@@ -44,7 +46,7 @@ void validate_creds(std::string username, const std::string &password, const boo
     if (verbose)
         OPENVPN_LOG("VALIDATE username='" << username << "' password='" << password << "' expected res=" << expected_result);
     SafeString password_safe(password);
-    const AuthCreds ac(std::move(username), std::move(password_safe), "");
+    const AuthCreds ac(std::move(username), std::move(password_safe), "", TLSSessionInfo{});
     const bool actual_result = ac.is_valid(strict);
     EXPECT_EQ(actual_result, expected_result);
 }

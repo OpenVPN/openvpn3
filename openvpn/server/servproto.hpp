@@ -354,7 +354,8 @@ class ServerProto
         void server_auth(const std::string &username,
                          const SafeString &password,
                          const std::string &peer_info,
-                         const AuthCert::Ptr &auth_cert) override
+                         const AuthCert::Ptr &auth_cert,
+                         TLSSessionInfo tls_info) override
         {
             constexpr size_t MAX_USERNAME_SIZE = 256;
             constexpr size_t MAX_PASSWORD_SIZE = 16384;
@@ -363,7 +364,8 @@ class ServerProto
             {
                 AuthCreds::Ptr auth_creds(new AuthCreds(Unicode::utf8_printable(username, MAX_USERNAME_SIZE | Unicode::UTF8_FILTER),
                                                         Unicode::utf8_printable(password, MAX_PASSWORD_SIZE | Unicode::UTF8_FILTER | Unicode::UTF8_PASS_FMT),
-                                                        Unicode::utf8_printable(peer_info, Unicode::UTF8_FILTER | Unicode::UTF8_PASS_FMT)));
+                                                        Unicode::utf8_printable(peer_info, Unicode::UTF8_FILTER | Unicode::UTF8_PASS_FMT),
+                                                        std::move(tls_info)));
                 proto_request_push = ProtoContext::IvProtoHelper(auth_creds->peer_info).client_supports_request_push();
                 ManLink::send->auth_request(auth_creds, auth_cert, peer_addr);
             }

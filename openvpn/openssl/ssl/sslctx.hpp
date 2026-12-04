@@ -868,6 +868,30 @@ class OpenSSLContext : public SSLFactoryAPI
             return ssl_handshake_details(ssl);
         }
 
+        /**
+         * @brief Return the negotiated control channel parameters
+         * @return all fields empty until a cipher suite has been negotiated
+         */
+        [[nodiscard]] TLSSessionInfo tls_session_info() const override
+        {
+            // Before the handshake, SSL_get_version() reports the configured maximum
+            const SSL_CIPHER *ciph = SSL_get_current_cipher(ssl);
+            if (ciph == nullptr)
+                return {};
+
+            // SSL_CIPHER_standard_name() is NULL for a cipher without an IANA name
+            const char *suite = SSL_CIPHER_standard_name(ciph);
+            TLSSessionInfo info{.version = SSL_get_version(ssl),
+                                .cipher_suite = suite != nullptr ? suite : SSL_CIPHER_get_name(ciph),
+                                .group = {}};
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+            // OpenSSL 3.0 and 3.1 get SSL_get0_group_name() from openssl/compat.hpp
+            if (const char *group = SSL_get0_group_name(ssl))
+                info.group = group;
+#endif
+            return info;
+        }
+
         bool export_keying_material(const std::string &label, unsigned char *dest, size_t size) override
         {
             return SSL_get_session(ssl) && SSL_export_keying_material(ssl, dest, size, label.c_str(), label.size(), nullptr, 0, 0) == 1;

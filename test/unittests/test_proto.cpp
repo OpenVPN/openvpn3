@@ -26,12 +26,14 @@
 #include <limits>
 #include <map>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <openvpn/common/platform.hpp>
 #include <openvpn/ssl/sslchoose.hpp>
 #include <openvpn/ssl/sni_metadata.hpp>
+#include <openvpn/ssl/tls_session_info.hpp>
 #include <openvpn/client/cliproto.hpp>
 
 
@@ -197,6 +199,7 @@
 #endif
 
 #if defined(USE_OPENSSL) || defined(USE_OPENSSL_SERVER)
+#include <openssl/opensslv.h>
 #include <openvpn/openssl/crypto/api.hpp>
 #include <openvpn/openssl/ssl/sslctx.hpp>
 #include <openvpn/openssl/util/rand.hpp>
@@ -641,12 +644,22 @@ class TestProtoServer : public TestProto
     {
     }
 
+    //! When set, collects the TLS session info of every server_auth() call.
+    std::vector<TLSSessionInfo> *tls_info_seen = nullptr;
+
   private:
+    /**
+     * @brief Accept only the credentials TestProtoClient sends
+     * @throws auth_failed  on any other username or password
+     */
     void server_auth(const std::string &username,
                      const SafeString &password,
                      const std::string &peer_info,
-                     const AuthCert::Ptr &auth_cert) override
+                     const AuthCert::Ptr & /*auth_cert*/,
+                     TLSSessionInfo tls_info) override
     {
+        if (tls_info_seen != nullptr)
+            tls_info_seen->push_back(std::move(tls_info));
 #ifdef VERBOSE
         std::cout << "**** AUTHENTICATE " << username << '/' << password << " PEER INFO:\n";
         std::cout << peer_info;
@@ -1123,6 +1136,8 @@ struct proto_test
     std::string client_sni;
     //! Message loop length; one renegotiation takes about RENEG * 10 iterations.
     int iterations = ITER;
+    //! When set, collects what the server's server_auth() is given.
+    std::vector<TLSSessionInfo> *tls_info_seen = nullptr;
 };
 
 // execute the unit test in one thread
@@ -1130,6 +1145,8 @@ int test(const struct proto_test &t)
 {
     if (t.sni_probe)
         t.sni_probe->asked.clear();
+    if (t.tls_info_seen)
+        t.tls_info_seen->clear();
 
     try
     {
@@ -1290,6 +1307,7 @@ int test(const struct proto_test &t)
 
         TestProtoClient cli_proto(cp, cli_stats);
         TestProtoServer serv_proto(sp, serv_stats);
+        serv_proto.tls_info_seen = t.tls_info_seen;
 
         for (int i = 0; i < SITER; ++i)
         {
@@ -1699,6 +1717,42 @@ TEST_F(ProtoUnitTest, TlsCryptV2ControlPacketCapHonored)
 {
     int ret = test_retry(N_RETRIES, {.tls_crypt_v2_key_fn = "tls-crypt-v2-client-with-serverkey.key", .force_resend_wkc = true, .mssfix_ctrl = 420});
     EXPECT_EQ(ret, 0);
+}
+
+namespace openvpn {
+//! Lets gmock name the fields of a TLSSessionInfo that fails a matcher.
+void PrintTo(const TLSSessionInfo &info, std::ostream *os)
+{
+    *os << "{version: \"" << info.version << "\", cipher_suite: \"" << info.cipher_suite
+        << "\", group: \"" << info.group << "\"}";
+}
+} // namespace openvpn
+
+// Enough for a few renegotiations, each of which authenticates again.
+constexpr int tls_info_iter = 50000;
+
+// server_auth() learns the control channel parameters of the session the credentials came on.
+TEST_F(ProtoUnitTest, ServerAuthGetsTlsSessionInfo)
+{
+    using namespace testing;
+
+    std::vector<TLSSessionInfo> seen;
+    const int ret = test_retry(N_RETRIES, {.iterations = tls_info_iter, .tls_info_seen = &seen});
+    EXPECT_EQ(ret, 0);
+
+    // Every renegotiation authenticates again, on a session negotiated the same way.
+    ASSERT_FALSE(seen.empty());
+    EXPECT_THAT(seen, Each(Eq(seen.front())));
+
+#if defined(USE_OPENSSL_SERVER) && OPENSSL_VERSION_NUMBER >= 0x30000000L
+    const Matcher<const std::string &> group = Not(IsEmpty());
+#else
+    const Matcher<const std::string &> group = IsEmpty();
+#endif
+    EXPECT_THAT(seen.front(),
+                AllOf(Field("version", &TLSSessionInfo::version, AnyOf("TLSv1.2", "TLSv1.3")),
+                      Field("cipher_suite", &TLSSessionInfo::cipher_suite, StartsWith("TLS")),
+                      Field("group", &TLSSessionInfo::group, group)));
 }
 
 #if defined(USE_TLS_CRYPT_V2) && defined(USE_OPENSSL_SERVER)

@@ -175,11 +175,17 @@ class ProtoContextCallbackInterface
     }
 
     /** Called on server with credentials and peer info provided by client.
-     *Should be overriden by derived class if credentials are required. */
+     * Should be overridden by derived class if credentials are required.
+     * @param username   username sent by the client, empty if none
+     * @param password   password sent by the client, empty if none
+     * @param peer_info  peer info (IV_* variables) sent by the client
+     * @param auth_cert  client certificate details, if any
+     * @param tls_info   control channel parameters of the TLS session that carried them */
     virtual void server_auth(const std::string &username,
                              const SafeString &password,
                              const std::string &peer_info,
-                             const AuthCert::Ptr &auth_cert)
+                             const AuthCert::Ptr &auth_cert,
+                             TLSSessionInfo tls_info)
     {
     }
 
@@ -3689,7 +3695,7 @@ class ProtoContext : public logging::LoggingMixin<OPENVPN_DEBUG_PROTO,
                 const std::string username = read_auth_string<std::string>(*buf);
                 const SafeString password = read_auth_string<SafeString>(*buf);
                 const std::string peer_info = read_auth_string<std::string>(*buf);
-                proto.proto_callback->server_auth(username, password, peer_info, Base::auth_cert());
+                proto.proto_callback->server_auth(username, password, peer_info, Base::auth_cert(), Base::tls_session_info());
             }
         }
 

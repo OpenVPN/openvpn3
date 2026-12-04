@@ -709,14 +709,22 @@ class MbedTLSContext : public SSLFactoryAPI
 
         std::string ssl_handshake_details() const override
         {
-            if (ssl)
-            {
-                const char *ver = mbedtls_ssl_get_version(ssl);
-                const char *cs = mbedtls_ssl_get_ciphersuite(ssl);
-                if (ver && cs)
-                    return ver + std::string("/") + cs;
-            }
-            return "";
+            const TLSSessionInfo info = tls_session_info();
+            return info.empty() ? std::string{} : info.version + '/' + info.cipher_suite;
+        }
+
+        /**
+         * @brief Return the negotiated control channel parameters
+         * @return all fields empty until a cipher suite has been negotiated;
+         *         never a group, since mbed TLS does not expose the negotiated one
+         */
+        [[nodiscard]] TLSSessionInfo tls_session_info() const override
+        {
+            // the suite is NULL until a session has been negotiated
+            if (ssl != nullptr)
+                if (const char *suite = mbedtls_ssl_get_ciphersuite(ssl))
+                    return {.version = mbedtls_ssl_get_version(ssl), .cipher_suite = suite, .group = {}};
+            return {};
         }
 
         bool export_keying_material(const std::string &label, unsigned char *, size_t size) override

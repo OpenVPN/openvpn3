@@ -37,6 +37,7 @@
 #include <openvpn/ssl/tls_cert_profile.hpp>
 #include <openvpn/ssl/sess_ticket.hpp>
 #include <openvpn/ssl/cn_reject_handler.hpp>
+#include <openvpn/ssl/tls_session_info.hpp>
 #include <openvpn/random/randapi.hpp>
 #include "openvpn/log/logger.hpp"
 
@@ -67,6 +68,13 @@ class SSLAPI : public RC<thread_unsafe_refcount>
     virtual bool read_ciphertext_ready() const = 0;
     virtual BufferPtr read_ciphertext() = 0;
     virtual std::string ssl_handshake_details() const = 0;
+
+    /**
+     * @brief Return the negotiated control channel parameters
+     * @return all fields empty until a cipher suite has been negotiated
+     */
+    [[nodiscard]] virtual TLSSessionInfo tls_session_info() const = 0;
+
     virtual bool export_keying_material(const std::string &label, unsigned char *dest, size_t size) = 0;
     virtual bool did_full_handshake() = 0;
     virtual const AuthCert::Ptr &auth_cert() const = 0;

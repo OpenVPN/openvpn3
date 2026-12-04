@@ -250,6 +250,14 @@ class ProtoStackBase
         return ssl_->ssl_handshake_details();
     }
 
+    /**
+     * @brief Return the control channel parameters negotiated by this TLS session
+     */
+    [[nodiscard]] TLSSessionInfo tls_session_info() const
+    {
+        return ssl_->tls_session_info();
+    }
+
     void export_key_material(OpenVPNStaticKey &key, const std::string &label) const
     {
         if (!ssl_->export_keying_material(label, key.raw_alloc(), OpenVPNStaticKey::KEY_SIZE))
