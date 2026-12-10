@@ -71,7 +71,7 @@ class Dns
      * manually created ones in the second key will be used (if they exist).
      */
     static constexpr std::array<PCWSTR, 2> searchlist_subkeys{
-        LR"(SOFTWARE\Policies\Microsoft\WindowsNT\DNSClient)",
+        LR"(SOFTWARE\Policies\Microsoft\Windows NT\DNSClient)",
         LR"(System\CurrentControlSet\Services\TCPIP\Parameters)"};
 
     /**
