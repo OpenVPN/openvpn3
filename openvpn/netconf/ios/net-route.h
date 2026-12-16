@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: APSL-2.0 AND BSD-4-Clause-UC */
 /*
  * Copyright (c) 2000-2013 Apple Inc. All rights reserved.
  *
