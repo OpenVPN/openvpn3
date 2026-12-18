@@ -218,6 +218,9 @@ class Dns
     /**
      * @brief Set interface specific domain suffix
      *
+     * The static suffix is used, because Windows prefers it over one
+     * from DHCP, regardless of whether DHCP is enabled.
+     *
      * @param  itf_name   interface alias name to set the domain suffix for
      * @param  domain     domain suffix to set as wide character string
      *
@@ -232,8 +235,7 @@ class Dns
         }
 
         typename REG::Key itf_key(std::wstring(REG::subkey_ipv4_itfs) + L"\\" + iid);
-        PCWSTR name = dhcp_enabled_on_itf<REG>(itf_key) ? L"DhcpDomain" : L"Domain";
-        LSTATUS err = REG::set_string(itf_key, name, domain);
+        LSTATUS err = REG::set_string(itf_key, L"Domain", domain);
         if (err)
         {
             return false;
