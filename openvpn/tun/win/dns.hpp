@@ -216,6 +216,20 @@ class Dns
     }
 
     /**
+     * @brief Open the registry key of an interface by its alias name
+     *
+     * @param  itf_name   interface alias name
+     * @return REG::Key   the key, undefined if the interface was not found
+     */
+    static typename REG::Key open_itf_key(const std::string &itf_name)
+    {
+        const std::wstring iid = NETAPI::get_itf_id(itf_name);
+        if (iid.empty())
+            return {};
+        return typename REG::Key(std::wstring(REG::subkey_ipv4_itfs) + L"\\" + iid);
+    }
+
+    /**
      * @brief Set interface specific domain suffix
      *
      * The static suffix is used, because Windows prefers it over one
@@ -228,20 +242,27 @@ class Dns
      */
     static bool set_itf_domain_suffix(const std::string &itf_name, const std::wstring &domain)
     {
-        const std::wstring iid = NETAPI::get_itf_id(itf_name);
-        if (iid.empty())
-        {
+        auto itf_key = open_itf_key(itf_name);
+        if (!itf_key.defined())
             return false;
-        }
+        return REG::set_string(itf_key, L"Domain", domain) == ERROR_SUCCESS;
+    }
 
-        typename REG::Key itf_key(std::wstring(REG::subkey_ipv4_itfs) + L"\\" + iid);
-        LSTATUS err = REG::set_string(itf_key, L"Domain", domain);
-        if (err)
-        {
-            return false;
-        }
-
-        return true;
+    /**
+     * @brief Clear the interface specific domain suffix, if it was set by us
+     *
+     * Leaves a suffix alone that differs from the pushed domain, e.g. one
+     * configured on the interface, if the domains went into a search list.
+     *
+     * @param  itf_name   interface alias name to clear the domain suffix for
+     * @param  domain     pushed domain(s) as wide character string
+     */
+    static void clear_itf_domain_suffix(const std::string &itf_name, const std::wstring &domain)
+    {
+        auto itf_key = open_itf_key(itf_name);
+        auto [suffix, error] = REG::get_string(itf_key, L"Domain");
+        if (!error && ::_wcsicmp(suffix.c_str(), domain.c_str()) == 0)
+            REG::set_string(itf_key, L"Domain", {});
     }
 
     /**
@@ -376,8 +397,9 @@ class Dns
      * @brief Remove domain suffix(es) from the system
      *
      * If a search list exists, it is restored to the previous state.
-     * The adapter domain suffix is also emptied. And temporary values
-     * from the registry are removed if they are no longer needed.
+     * The adapter domain suffix is also emptied, if it is the one we
+     * set. And temporary values from the registry are removed if they
+     * are no longer needed.
      *
      * @param  itf_name   alias name of the interface the suffix is removed from
      * @param  domains    a comma separated list of domain names to be removed
@@ -389,7 +411,7 @@ class Dns
             return;
         }
 
-        set_itf_domain_suffix(itf_name, {});
+        clear_itf_domain_suffix(itf_name, wstring::from_utf8(domains));
 
         auto [list_key, list_exists] = open_searchlist_key();
         if (list_exists)
