@@ -267,6 +267,35 @@ class Dns
         return err ? false : true;
     }
 
+    /**
+     * @brief Find domains that were appended to a search list
+     *
+     * Searches from the end, because pushed domains are appended to the
+     * list. The list may already contain the same domains earlier, e.g.
+     * from the original list or as an interface suffix. Only matches whole
+     * domains, so "lan" is not found in "corp.lan".
+     *
+     * @param  list     comma separated search list to search in
+     * @param  domains  comma separated domains to find
+     * @return size_t   position of the domains in the list, or npos
+     */
+    static size_t find_appended_domains(const std::wstring &list, const std::wstring &domains)
+    {
+        size_t pos = list.npos;
+        while ((pos = list.rfind(domains, pos)) != list.npos)
+        {
+            const size_t end = pos + domains.size();
+            const bool starts_domain = pos == 0 || list[pos - 1] == L',';
+            const bool ends_domain = end == list.size() || list[end] == L',';
+            if (starts_domain && ends_domain)
+                return pos;
+            if (pos == 0)
+                break;
+            --pos;
+        }
+        return list.npos;
+    }
+
   public:
     OPENVPN_EXCEPTION(dns_error);
 
@@ -371,7 +400,7 @@ class Dns
 
             // Remove domains from list
             const std::wstring wdomains = wstring::from_utf8(domains);
-            auto pos = searchlist.find(wdomains);
+            auto pos = find_appended_domains(searchlist, wdomains);
             if (pos != searchlist.npos)
             {
                 // Domains are in the search list, remove them
